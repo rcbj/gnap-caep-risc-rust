@@ -9,7 +9,7 @@ use crate::keys::public_key_object;
 use crate::proof::{detached_jws, interaction_hash, sign_request};
 use crate::subject::{person_from, IdCheck, Person};
 use crate::urlutil::{href, is_loopback, origin, well_known};
-use rand::RngCore;
+use rand::Rng;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -148,7 +148,7 @@ impl Client {
             return Err(fail("config", "access is required"));
         }
         let mut nonce = [0u8; 24];
-        rand::thread_rng().fill_bytes(&mut nonce);
+        rand::rng().fill_bytes(&mut nonce);
         let client_nonce = crate::codec::b64url(&nonce);
         let mut body = Map::new();
         body.insert("access_token".into(), Value::Object(Map::from_iter([("access".into(), Value::Array(rights))])));

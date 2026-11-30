@@ -8,7 +8,7 @@ use p256::ecdsa::SigningKey;
 use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey};
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::traits::PublicKeyParts;
-use rsa::{BigUint, RsaPrivateKey, RsaPublicKey};
+use rsa::{RsaPrivateKey, RsaPublicKey};
 use serde_json::{Map, Value};
 use sha2::{Sha256, Sha384, Sha512};
 use p256::ecdsa::signature::{Signer as _, Verifier as _};
@@ -119,7 +119,7 @@ pub fn verify_jwk(jwk: &Map<String, Value>, alg: &str, data: &[u8], signature: &
     if kty == "RSA" {
         let Some(n) = jwk.get("n").and_then(|v| v.as_str()).and_then(|s| b64url_decode(s).ok()) else { return false };
         let Some(e) = jwk.get("e").and_then(|v| v.as_str()).and_then(|s| b64url_decode(s).ok()) else { return false };
-        let Ok(public) = RsaPublicKey::new(BigUint::from_bytes_be(&n), BigUint::from_bytes_be(&e)) else { return false };
+        let Ok(public) = RsaPublicKey::new(rsa::BoxedUint::from_be_slice_vartime(&n), rsa::BoxedUint::from_be_slice_vartime(&e)) else { return false };
         return verify_rsa(&public, alg, data, signature);
     }
     if kty == "EC" && alg == "ES256" && jwk.get("crv").and_then(|v| v.as_str()) == Some("P-256") {
@@ -193,8 +193,8 @@ fn public_jwk(secret: &Secret) -> Result<Map<String, Value>, Error> {
         }
         Secret::Rsa(key) => {
             jwk.insert("kty".into(), Value::String("RSA".into()));
-            jwk.insert("n".into(), Value::String(b64url(&key.n().to_bytes_be())));
-            jwk.insert("e".into(), Value::String(b64url(&key.e().to_bytes_be())));
+            jwk.insert("n".into(), Value::String(b64url(&key.n().to_be_bytes_trimmed_vartime())));
+            jwk.insert("e".into(), Value::String(b64url(&key.e().to_be_bytes_trimmed_vartime())));
             jwk.insert("alg".into(), Value::String("RS256".into()));
         }
     }
@@ -229,7 +229,8 @@ fn same_public(secret: &Secret, cert_der: &[u8]) -> Result<bool, Error> {
             point.data() == ours.as_bytes()
         }
         (Secret::Rsa(key), x509_parser::public_key::PublicKey::RSA(rsa_key)) => {
-            BigUint::from_bytes_be(rsa_key.modulus) == *key.n() && BigUint::from_bytes_be(rsa_key.exponent) == *key.e()
+            rsa::BoxedUint::from_be_slice_vartime(rsa_key.modulus).to_be_bytes_trimmed_vartime() == key.n().to_be_bytes_trimmed_vartime()
+                && rsa::BoxedUint::from_be_slice_vartime(rsa_key.exponent).to_be_bytes_trimmed_vartime() == key.e().to_be_bytes_trimmed_vartime()
         }
         _ => false,
     })
@@ -288,7 +289,7 @@ fn pad(data: &[u8], size: usize) -> Vec<u8> {
 }
 
 fn sign_rsa(key: &RsaPrivateKey, alg: &str, data: &[u8]) -> Result<Vec<u8>, Error> {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     match alg {
         "RS256" => Ok(Signer::<rsa::pkcs1v15::Signature>::sign(&rsa::pkcs1v15::SigningKey::<Sha256>::new(key.clone()), data).to_vec()),
         "RS384" => Ok(Signer::<rsa::pkcs1v15::Signature>::sign(&rsa::pkcs1v15::SigningKey::<Sha384>::new(key.clone()), data).to_vec()),

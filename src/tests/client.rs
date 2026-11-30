@@ -36,14 +36,14 @@ fn sha256(data: &[u8]) -> Vec<u8> {
 
 fn id_key() -> &'static RsaPrivateKey {
     static KEY: OnceLock<RsaPrivateKey> = OnceLock::new();
-    KEY.get_or_init(|| RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap())
+    KEY.get_or_init(|| RsaPrivateKey::new(&mut rand::rng(), 2048).unwrap())
 }
 
 fn id_jwk() -> Value {
     json!({
         "kty": "RSA",
-        "n": b64url(&id_key().n().to_bytes_be()),
-        "e": b64url(&id_key().e().to_bytes_be()),
+        "n": b64url(&id_key().n().to_be_bytes_trimmed_vartime()),
+        "e": b64url(&id_key().e().to_be_bytes_trimmed_vartime()),
         "kid": "id1",
         "alg": "RS256",
         "use": "sig",

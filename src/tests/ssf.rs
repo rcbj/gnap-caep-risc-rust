@@ -25,19 +25,19 @@ fn b64url(data: &[u8]) -> String {
 
 pub(super) fn rsa_key() -> &'static RsaPrivateKey {
     static KEY: OnceLock<RsaPrivateKey> = OnceLock::new();
-    KEY.get_or_init(|| RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap())
+    KEY.get_or_init(|| RsaPrivateKey::new(&mut rand::rng(), 2048).unwrap())
 }
 
 pub(super) fn other_key() -> &'static RsaPrivateKey {
     static KEY: OnceLock<RsaPrivateKey> = OnceLock::new();
-    KEY.get_or_init(|| RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap())
+    KEY.get_or_init(|| RsaPrivateKey::new(&mut rand::rng(), 2048).unwrap())
 }
 
 fn jwk(key: &RsaPrivateKey, kid: &str) -> Map<String, Value> {
     let mut doc = Map::new();
     doc.insert("kty".into(), json!("RSA"));
-    doc.insert("n".into(), json!(b64url(&key.n().to_bytes_be())));
-    doc.insert("e".into(), json!(b64url(&key.e().to_bytes_be())));
+    doc.insert("n".into(), json!(b64url(&key.n().to_be_bytes_trimmed_vartime())));
+    doc.insert("e".into(), json!(b64url(&key.e().to_be_bytes_trimmed_vartime())));
     doc.insert("kid".into(), json!(kid));
     doc.insert("alg".into(), json!("RS256"));
     doc.insert("use".into(), json!("sig"));

@@ -290,6 +290,11 @@ def application_fields(files, key_json, include_key):
     fields["gnapFinishUri"] = [files["finishUri"]]
     fields["gnapInteractionStartModes"] = files["interactionStart"]
     fields["gnapBearerTokens"] = "FALSE"
+    # A trusted client instance (RFC 9635 section 2.3.3): the Shared Signals
+    # receiver authenticates with a grant issued to the client itself, never
+    # with a signed-in person's. A sign-in still interacts: it asks for the
+    # person's subject and carries no verified user assertion.
+    fields["gnapSkipInteraction"] = "TRUE"
     if files.get("displayUri"):
         fields["gnapDisplayUri"] = files["displayUri"]
     fields["oauthAllowedScope"] = files["scopes"]

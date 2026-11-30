@@ -208,6 +208,13 @@ fn dispatch(stub: &Stub, method: &str, path: &str, headers: &HashMap<String, Str
     if path == "/jwks" {
         return http(200, &json!({"keys": [id_jwk()]}).to_string());
     }
+    if path == "/gnap" && method == "POST" && !body.contains("\"interact\"") {
+        // A grant for the client itself: no interaction, a token at once.
+        return http(200, &json!({
+            "instance_id": "instance-1",
+            "access_token": {"value": "client-only-1", "access": ["ssf.read", "ssf.manage"], "expires_in": 3600},
+        }).to_string());
+    }
     if path == "/gnap" && method == "POST" {
         let cont = if behavior.foreign { "https://evil.example/continue".to_string() } else { format!("{}/continue", stub.base) };
         return http(200, &json!({
@@ -227,13 +234,16 @@ fn dispatch(stub: &Stub, method: &str, path: &str, headers: &HashMap<String, Str
             return http(400, &json!({"error": "too_fast", "continue": {"uri": format!("{}/continue", stub.base), "wait": 0, "access_token": {"value": "cont-token"}}}).to_string());
         }
         let aud = behavior.aud.clone();
-        let sub = behavior.sub.clone();
+        // An interact_ref "as-<sub>" signs in that person (the concurrency tests' many users).
+        let asked: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        let sub = asked["interact_ref"].as_str().and_then(|r| r.strip_prefix("as-")).map(str::to_string).unwrap_or_else(|| behavior.sub.clone());
         let iss_sub = behavior.iss_sub.clone().unwrap_or(sub.clone());
         let bearer = behavior.bearer;
         drop(behavior);
         let token = id_token(&stub.base, &aud, &sub);
+        let value = if asked["interact_ref"].as_str().is_some_and(|r| r.starts_with("as-")) { format!("access-{sub}") } else { "access-1".to_string() };
         let mut access = json!({
-            "value": "access-1",
+            "value": value,
             "access": ["ssf.read", "ssf.manage"],
             "expires_in": 3600,
             "manage": {"uri": format!("{}/token/grant-9", stub.base), "access_token": {"value": "manage-1"}},
@@ -682,3 +692,183 @@ impl Clone for Seen {
     }
 }
 
+
+// ---- Concurrency: many users, one-time finishes, the grants in progress (#47) ----
+
+/// Runs `n` threads released together by a barrier and answers their results.
+fn together<T: Send + 'static>(n: usize, work: impl Fn(usize) -> T + Send + Sync + 'static) -> Vec<T> {
+    let barrier = Arc::new(std::sync::Barrier::new(n));
+    let work = Arc::new(work);
+    let handles: Vec<_> = (0..n)
+        .map(|i| {
+            let (barrier, work) = (barrier.clone(), work.clone());
+            std::thread::spawn(move || {
+                barrier.wait();
+                work(i)
+            })
+        })
+        .collect();
+    handles.into_iter().map(|h| h.join().unwrap()).collect()
+}
+
+/// The `hash` and `interact_ref` that finish `pending` for `interact_ref`.
+fn finish_query(stub: &Stub, request: &Value, interact_ref: &str) -> String {
+    let nonce = request["interact"]["finish"]["nonce"].as_str().unwrap();
+    let digest = finish_hash(nonce, interact_ref, &format!("{}/gnap", stub.base));
+    format!("hash={digest}&interact_ref={interact_ref}")
+}
+
+/// Regression (#47): the match, the removal of the grant in progress and the record of the
+/// hash were two critical sections, so two finishes of one interaction both continued it
+/// (4 rounds in 300 before the fix). Exactly one of four concurrent finishes may succeed.
+#[test]
+fn concurrency_a_finish_redirect_is_consumed_once() {
+    let stub = start_server();
+    let gnap = Arc::new(client(&stub, "httpsig"));
+    let rounds = 100;
+    for round in 0..rounds {
+        let (result, request) = started(&gnap, &stub);
+        let query = finish_query(&stub, &request, &format!("ref-{round}"));
+        let id = result.pending.as_ref().unwrap().id.clone();
+        let (g, q, i) = (gnap.clone(), query.clone(), id.clone());
+        let oks = together(4, move |_| g.finish_redirect(q.clone(), &[i.as_str()]).is_ok());
+        assert_eq!(oks.iter().filter(|ok| **ok).count(), 1, "round {round}: {oks:?}");
+    }
+    let continues = stub.seen.lock().unwrap().iter().filter(|c| c.url == "/continue").count();
+    assert_eq!(continues, rounds, "one continuation per interaction");
+}
+
+/// The same interaction finished by a redirect and a push at once: one wins.
+#[test]
+fn concurrency_a_redirect_and_a_push_of_one_interaction_continue_once() {
+    let stub = start_server();
+    let gnap = Arc::new(client(&stub, "httpsig"));
+    for round in 0..60 {
+        let (result, request) = started(&gnap, &stub);
+        let nonce = request["interact"]["finish"]["nonce"].as_str().unwrap().to_string();
+        let iref = format!("push-{round}");
+        let digest = finish_hash(&nonce, &iref, &format!("{}/gnap", stub.base));
+        let id = result.pending.as_ref().unwrap().id.clone();
+        let g = gnap.clone();
+        let oks = together(4, move |i| {
+            if i % 2 == 0 {
+                g.finish_redirect(format!("hash={digest}&interact_ref={iref}"), &[id.as_str()]).is_ok()
+            } else {
+                g.finish_push(&json!({"hash": digest, "interact_ref": iref})).is_ok()
+            }
+        });
+        assert_eq!(oks.iter().filter(|ok| **ok).count(), 1, "round {round}: {oks:?}");
+    }
+}
+
+/// Eight people sign in at once through one shared client: each ends with their own subject
+/// and token, and none is lost or crossed.
+#[test]
+fn concurrency_many_users_sign_in_at_once_each_with_their_own_grant() {
+    let stub = start_server();
+    let gnap = Arc::new(client(&stub, "httpsig"));
+    for round in 0..5 {
+        let (g, s) = (gnap.clone(), stub.clone());
+        let done = together(8, move |i| {
+            let started = g.request_grant().unwrap();
+            let pending = started.pending.unwrap();
+            let nonce = pending.client_nonce.clone();
+            let user = format!("user-{round}-{i}");
+            let iref = format!("as-{user}");
+            let digest = finish_hash(&nonce, &iref, &format!("{}/gnap", s.base));
+            let finished = g.finish_redirect(format!("hash={digest}&interact_ref={iref}"), &[pending.id.as_str()]).unwrap();
+            (user, finished.grant)
+        });
+        for (user, grant) in done {
+            assert_eq!(grant.subject.as_ref().unwrap().sub, user);
+            assert_eq!(grant.subject.as_ref().unwrap().email.as_deref(), Some(format!("{user}@example.com").as_str()));
+            assert_eq!(grant.access_token, format!("access-{user}"));
+        }
+    }
+}
+
+/// A finish carrying another browser's pending id is refused, even while that browser's own
+/// finish runs concurrently.
+#[test]
+fn concurrency_a_finish_only_matches_the_browser_that_started_it() {
+    let stub = start_server();
+    let gnap = Arc::new(client(&stub, "httpsig"));
+    for round in 0..40 {
+        let (a, ra) = started(&gnap, &stub);
+        let (b, _rb) = started(&gnap, &stub);
+        let query = finish_query(&stub, &ra, &format!("ref-a-{round}"));
+        let (a_id, b_id) = (a.pending.unwrap().id, b.pending.unwrap().id);
+        let g = gnap.clone();
+        let oks = together(2, move |i| {
+            let id = if i == 0 { a_id.clone() } else { b_id.clone() };
+            g.finish_redirect(query.clone(), &[id.as_str()]).is_ok()
+        });
+        assert_eq!(oks, vec![true, false], "round {round}");
+    }
+}
+
+/// Regression (#47): past 1000 grants in progress the eviction removed an arbitrary entry
+/// (a HashMap's first key). It must remove the oldest: after 1003 starts, the first three can
+/// no longer be finished, and the fourth and the last still can.
+#[test]
+fn eviction_past_the_cap_drops_the_oldest_grant_in_progress() {
+    let stub = start_server();
+    let gnap = client(&stub, "httpsig");
+    let started: Vec<crate::Pending> = (0..1003).map(|_| gnap.request_grant().unwrap().pending.unwrap()).collect();
+    let finish = |pending: &crate::Pending, iref: &str| {
+        let digest = finish_hash(&pending.client_nonce, iref, &format!("{}/gnap", stub.base));
+        gnap.finish_redirect(format!("hash={digest}&interact_ref={iref}"), &[pending.id.as_str()])
+    };
+    for (i, pending) in started.iter().take(3).enumerate() {
+        let err = finish(pending, &format!("old-{i}")).must_err();
+        assert!(err.to_string().contains("this browser"), "the oldest went: {err}");
+    }
+    assert!(finish(&started[3], "fourth").is_ok(), "the fourth oldest is kept");
+    assert!(finish(&started[1002], "last").is_ok(), "the newest is kept");
+}
+
+/// Grants in progress started, finished and evicted from many threads at once: no panic, and
+/// every finish of a grant still in progress succeeds once.
+#[test]
+fn concurrency_the_store_of_grants_in_progress_under_concurrent_use() {
+    let stub = start_server();
+    let gnap = Arc::new(client(&stub, "httpsig"));
+    let (g, s) = (gnap.clone(), stub.clone());
+    let results = together(8, move |i| {
+        let mut ok = 0;
+        for j in 0..6 {
+            let started = g.request_grant().unwrap();
+            let pending = started.pending.unwrap();
+            let iref = format!("as-u{i}x{j}");
+            let digest = finish_hash(&pending.client_nonce, &iref, &format!("{}/gnap", s.base));
+            let query = format!("hash={digest}&interact_ref={iref}");
+            if g.finish_redirect(query.clone(), &[pending.id.as_str()]).is_ok() {
+                ok += 1;
+            }
+            assert!(g.finish_redirect(query, &[pending.id.as_str()]).is_err(), "a second finish is refused");
+        }
+        ok
+    });
+    assert_eq!(results, vec![6; 8]);
+}
+
+/// A grant for the client itself carries no interaction, no subject and no user.
+#[test]
+fn a_client_only_grant_asks_for_no_interaction_and_no_subject() {
+    let stub = start_server();
+    let gnap = client(&stub, "httpsig");
+    let grant = gnap.request_client_grant(None).unwrap();
+    assert_eq!(grant.access_token, "client-only-1");
+    assert!(grant.subject.is_none());
+    let body: Value = serde_json::from_str(&stub.seen.lock().unwrap().iter().rev().find(|c| c.method == "POST" && c.url == "/gnap").unwrap().body).unwrap();
+    assert!(body.get("interact").is_none() && body.get("subject").is_none() && body.get("user").is_none(), "{body}");
+    assert_eq!(body["access_token"]["access"], json!(["ssf.read", "ssf.manage"]));
+}
+
+/// `Client` and `SignalsReceiver` are shared across request threads.
+#[test]
+fn concurrency_the_shared_types_are_send_and_sync() {
+    fn shared<T: Send + Sync>() {}
+    shared::<Client>();
+    shared::<crate::SignalsReceiver>();
+}

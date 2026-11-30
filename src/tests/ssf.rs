@@ -73,6 +73,9 @@ pub(super) struct Tx {
     pub(super) subject_endpoints: bool,
     pub(super) subject_calls: Vec<(String, Value)>,
     pub(super) subject_status: u16,
+    /// Milliseconds a Remove Subject call waits before it is recorded and
+    /// answered: a transmitter whose answers take varying time.
+    pub(super) remove_delay_ms: u64,
 }
 
 pub(super) fn start_transmitter() -> (thread::JoinHandle<()>, Arc<Mutex<Tx>>, String) {
@@ -95,6 +98,7 @@ pub(super) fn start_transmitter() -> (thread::JoinHandle<()>, Arc<Mutex<Tx>>, St
         subject_endpoints: false,
         subject_calls: Vec::new(),
         subject_status: 0,
+        remove_delay_ms: 0,
     }));
     let shared = state.clone();
     let handle = thread::spawn(move || {
@@ -104,6 +108,10 @@ pub(super) fn start_transmitter() -> (thread::JoinHandle<()>, Arc<Mutex<Tx>>, St
             let shared = shared.clone();
             thread::spawn(move || {
                 let Ok((method, path, headers, body)) = read_http(&mut tcp) else { return };
+                if path == "/ssf/subjects:remove" {
+                    let delay = shared.lock().unwrap().remove_delay_ms;
+                    thread::sleep(Duration::from_millis(delay));
+                }
                 let response = handle(&shared, &method, &path, &headers, &body);
                 let _ = tcp.write_all(response.as_bytes());
             });
@@ -457,5 +465,183 @@ fn no_subject_calls_without_the_endpoints_or_with_the_switch_off() {
     receiver.untrack("g1");
     receiver.untrack("g2");
     assert!(calls(&state).is_empty());
+    receiver.stop();
+}
+
+// ---- Concurrency: start and stop, track and untrack, revocation per person (#47) ----
+
+/// Runs `n` threads released together by a barrier and answers their results.
+fn together<T: Send + 'static>(n: usize, work: impl Fn(usize) -> T + Send + Sync + 'static) -> Vec<T> {
+    let barrier = Arc::new(std::sync::Barrier::new(n));
+    let work = Arc::new(work);
+    let handles: Vec<_> = (0..n)
+        .map(|i| {
+            let (barrier, work) = (barrier.clone(), work.clone());
+            thread::spawn(move || {
+                barrier.wait();
+                work(i)
+            })
+        })
+        .collect();
+    handles.into_iter().map(|h| h.join().unwrap()).collect()
+}
+
+/// Regression (#47): `start` read `running` with no compare-and-swap, so concurrent starts
+/// each created or found a stream and each spawned a poll thread. They now start one.
+#[test]
+fn concurrency_concurrent_starts_start_one_receiver() {
+    warm_keys();
+    for round in 0..20 {
+        let (_server, state, base) = start_transmitter();
+        let (receiver, _errors) = subject_receiver(base, false);
+        let r = receiver.clone();
+        let results = together(6, move |_| r.start().is_ok());
+        assert!(results.iter().all(|ok| *ok), "round {round}: {results:?}");
+        assert_eq!(state.lock().unwrap().created, 1, "round {round}: one stream");
+        receiver.stop();
+    }
+}
+
+/// Poll versus stop: polls from other threads while `stop` runs; once `stop` returns, no poll
+/// thread is left, so the transmitter sees no further poll from the background.
+#[test]
+fn concurrency_poll_versus_stop_leaves_no_poll_thread() {
+    warm_keys();
+    for round in 0..4 {
+        let (_server, state, base) = start_transmitter();
+        let mut opt = ReceiverOpt::new(base, Arc::new(|_ids, _event| {}));
+        opt.poll_interval_ms = 5;
+        opt.headers = Some(Arc::new(|_m, _u, _b| vec![("authorization".into(), "GNAP app-token".into())]));
+        let receiver = SignalsReceiver::new(opt).unwrap();
+        receiver.start().unwrap();
+        let r = receiver.clone();
+        together(5, move |i| {
+            if i == 0 {
+                thread::sleep(Duration::from_millis(20));
+                r.stop();
+            } else {
+                for _ in 0..5 {
+                    let _ = r.poll_once();
+                }
+            }
+        });
+        receiver.stop();
+        let before = state.lock().unwrap().polls;
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(state.lock().unwrap().polls, before, "round {round}: a poll thread outlived stop");
+    }
+}
+
+/// The last call the transmitter saw for `person`: "add", "remove" or "".
+fn last_for(state: &Mutex<Tx>, person: &str) -> String {
+    calls(state).into_iter().filter(|(_, who)| who == person).map(|(kind, _)| kind).last().unwrap_or_default()
+}
+
+/// Regression (#47): Add and Remove Subject were decided and sent inline, unordered. A sign-in
+/// and the sign-out of the person's previous sign-in, at once, could leave a signed-in person
+/// removed at the transmitter. Each round ends with alice signed in, so the transmitter must
+/// end each round following her.
+#[test]
+fn concurrency_track_and_untrack_of_one_person_keep_the_subscription_right() {
+    let (_server, state, base) = start_transmitter();
+    {
+        let mut tx = state.lock().unwrap();
+        tx.subject_endpoints = true;
+        // A Remove Subject sent first can arrive after an Add sent later.
+        tx.remove_delay_ms = 15;
+    }
+    let (receiver, errors) = subject_receiver(base, true);
+    receiver.start().unwrap();
+    receiver.track(sign_in("a-0", "alice"));
+    for round in 1..80 {
+        let r = receiver.clone();
+        together(2, move |i| {
+            if i == 0 {
+                r.track(sign_in(&format!("a-{round}"), "alice"));
+            } else {
+                r.untrack(&format!("a-{}", round - 1));
+            }
+        });
+        assert_eq!(last_for(&state, "alice"), "add", "round {round}: alice is signed in and must be followed");
+    }
+    // Her last sign-out removes her, once.
+    receiver.untrack("a-79");
+    assert_eq!(last_for(&state, "alice"), "remove");
+    assert!(errors.lock().unwrap().is_empty(), "{:?}", errors.lock().unwrap());
+    receiver.stop();
+}
+
+/// Many people signing in and out at once on one receiver: every call alternates add and
+/// remove per person, and the transmitter ends following exactly those still signed in.
+#[test]
+fn concurrency_many_people_tracked_and_untracked_at_once() {
+    let (_server, state, base) = start_transmitter();
+    {
+        let mut tx = state.lock().unwrap();
+        tx.subject_endpoints = true;
+        tx.remove_delay_ms = 3;
+    }
+    let (receiver, _errors) = subject_receiver(base, true);
+    receiver.start().unwrap();
+    let r = receiver.clone();
+    together(8, move |i| {
+        let person = format!("p{i}");
+        for j in 0..10 {
+            r.track(sign_in(&format!("{person}-{j}"), &person));
+            r.track(sign_in(&format!("{person}-{j}-b"), &person));
+            r.untrack(&format!("{person}-{j}"));
+            if j < 9 {
+                r.untrack(&format!("{person}-{j}-b"));
+            }
+        }
+    });
+    for i in 0..8 {
+        let person = format!("p{i}");
+        let kinds: Vec<String> = calls(&state).into_iter().filter(|(_, who)| *who == person).map(|(kind, _)| kind).collect();
+        for pair in kinds.windows(2) {
+            assert_ne!(pair[0], pair[1], "{person}: {kinds:?}");
+        }
+        assert_eq!(kinds.last().map(String::as_str), Some("add"), "{person} is still signed in");
+    }
+    receiver.stop();
+}
+
+/// A session-revoked about A, with A and B signed in (twice each), ends A's sessions only,
+/// while other people sign in and out on other threads.
+#[test]
+fn concurrency_a_revocation_for_one_person_ends_only_theirs() {
+    let (_server, state, base) = start_transmitter();
+    let ended = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ended_cb = ended.clone();
+    let mut opt = ReceiverOpt::new(base.clone(), Arc::new(move |ids, _event| ended_cb.lock().unwrap().extend(ids.iter().cloned())));
+    opt.poll_interval_ms = 60_000;
+    opt.headers = Some(Arc::new(|_m, _u, _b| vec![("authorization".into(), "GNAP app-token".into())]));
+    let receiver = SignalsReceiver::new(opt).unwrap();
+    receiver.start().unwrap();
+    for (local, person) in [("A-1", "alice"), ("A-2", "alice"), ("B-1", "bob"), ("B-2", "bob")] {
+        receiver.track(sign_in(local, person));
+    }
+    deliver(&state, Events::SESSION_REVOKED, json!({"format": "iss_sub", "iss": base, "sub": "alice"}), json!({}), rsa_key(), None, None);
+    let r = receiver.clone();
+    together(5, move |i| {
+        if i == 0 {
+            r.poll_once().unwrap();
+        } else {
+            for j in 0..20 {
+                let local = format!("other-{i}-{j}");
+                r.track(sign_in(&local, &format!("other-{i}")));
+                r.untrack(&local);
+            }
+        }
+    });
+    let mut gone = ended.lock().unwrap().clone();
+    gone.sort();
+    assert_eq!(gone, vec!["A-1".to_string(), "A-2".to_string()]);
+    // Bob's sessions are still tracked: an event about him ends exactly them.
+    deliver(&state, Events::SESSION_REVOKED, json!({"format": "iss_sub", "iss": base, "sub": "bob"}), json!({}), rsa_key(), None, None);
+    receiver.poll_once().unwrap();
+    let mut gone = ended.lock().unwrap().clone();
+    gone.sort();
+    assert_eq!(gone, vec!["A-1".to_string(), "A-2".to_string(), "B-1".to_string(), "B-2".to_string()]);
     receiver.stop();
 }

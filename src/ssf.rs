@@ -370,6 +370,13 @@ struct Shared {
     inner: Mutex<Inner>,
     flight: Mutex<Option<Arc<Flight>>>,
     running: AtomicBool,
+    /// Held by `start` and `stop` from beginning to end, so two starts never
+    /// spawn two poll threads and a stop never races a start (#47).
+    life: Mutex<()>,
+    /// One lock per subject key, held while Add or Remove Subject is decided
+    /// and sent for that subject, so a concurrent track and untrack of the
+    /// same person are applied in order (#47).
+    subject_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
     entered: Mutex<bool>,
     entered_cv: Condvar,
@@ -437,6 +444,8 @@ impl SignalsReceiver {
                 }),
                 flight: Mutex::new(None),
                 running: AtomicBool::new(false),
+                life: Mutex::new(()),
+                subject_locks: Mutex::new(HashMap::new()),
                 thread: Mutex::new(None),
                 entered: Mutex::new(false),
                 entered_cv: Condvar::new(),
@@ -493,7 +502,12 @@ impl SignalsReceiver {
         self.shared.inner.lock().unwrap().handlers.entry(kind.to_string()).or_default().push(handler);
     }
 
+    /// Starts the poll thread, once: concurrent starts are serialised and
+    /// the second returns `Ok` on the running receiver. It makes network
+    /// calls (discovery, keys, the stream, Add Subject) on the caller's
+    /// thread, and a concurrent `stop` waits for it.
     pub fn start(&self) -> Result<(), Error> {
+        let _life = self.shared.life.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if self.shared.running.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -559,7 +573,11 @@ impl SignalsReceiver {
         Ok(())
     }
 
+    /// Stops the poll thread and waits until it has finished. Safe to call
+    /// from any thread, any number of times, but not from a handler or
+    /// `on_end` (the poll thread would wait for itself).
     pub fn stop(&self) {
+        let _life = self.shared.life.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.shared.running.store(false, Ordering::SeqCst);
         self.shared.wait_cv.notify_all();
         if let Some(handle) = self.shared.thread.lock().unwrap().take() {
@@ -1021,14 +1039,54 @@ impl Shared {
         (!endpoint.is_empty()).then_some((endpoint, stream_id))
     }
 
-    /// Add Subject for `session`'s person, unless the transmitter already
-    /// accepted that subject, the switch is off, or there is no endpoint.
+    /// Add Subject for `session`'s person when a tracked sign-in of theirs
+    /// remains and the transmitter has not accepted the subject yet.
     fn subject_added(&self, session: &TrackedSession) {
+        self.reconcile_subject(session);
+    }
+
+    /// Remove Subject for `session`'s person when no tracked sign-in of
+    /// theirs remains and the transmitter had accepted the subject.
+    fn subject_gone(&self, session: &TrackedSession) {
+        self.reconcile_subject(session);
+    }
+
+    /// Decides Add or Remove Subject for one person from the index as it is
+    /// NOW, under that subject's own lock, and sends it. Every track and
+    /// untrack calls this after changing the index, so whichever call runs
+    /// last sees the final index: the transmitter ends with the subject
+    /// exactly when a tracked sign-in of the person remains. Sent inline and
+    /// unordered, a concurrent track and untrack of the same person could
+    /// leave a signed-in person removed or a signed-out one added (#47).
+    fn reconcile_subject(&self, session: &TrackedSession) {
         if !self.add_subjects {
             return;
         }
         let Some(subject) = self.subject_of_session(session) else { return };
-        self.add_subject(subject, "a signed-in person");
+        let key = subject.to_string();
+        let lock = {
+            let mut locks = self.subject_locks.lock().unwrap();
+            locks.entry(key.clone()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+        };
+        {
+            let _held = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let tracked = {
+                let inner = self.inner.lock().unwrap();
+                inner.index.sessions.clone()
+            };
+            let wanted = tracked.iter().any(|other| self.subject_of_session(other).map(|s| s.to_string()).as_deref() == Some(key.as_str()));
+            let added = self.inner.lock().unwrap().added.contains(&key);
+            if wanted && !added {
+                self.add_subject(subject, "a signed-in person");
+            } else if !wanted && added {
+                self.remove_subject(subject, &key);
+            }
+        }
+        let mut locks = self.subject_locks.lock().unwrap();
+        // Ours and the map's: nobody else is waiting on this subject.
+        if locks.get(&key).map(|one| Arc::strong_count(one) == 2).unwrap_or(false) {
+            locks.remove(&key);
+        }
     }
 
     /// Add Subject for `subject` (`what` names it in a reported line, never
@@ -1052,28 +1110,11 @@ impl Shared {
         }
     }
 
-    /// Remove Subject for `session`'s person when no tracked sign-in of
-    /// theirs remains and the transmitter had accepted the subject.
-    fn subject_gone(&self, session: &TrackedSession) {
-        if !self.add_subjects {
-            return;
-        }
-        let Some(subject) = self.subject_of_session(session) else { return };
-        let key = subject.to_string();
-        let remaining = {
-            let inner = self.inner.lock().unwrap();
-            if !inner.added.contains(&key) {
-                return;
-            }
-            inner.index.sessions.clone()
-        };
-        if remaining.iter().any(|other| self.subject_of_session(other).map(|s| s.to_string()).as_deref() == Some(key.as_str())) {
-            return;
-        }
-        if !self.inner.lock().unwrap().added.remove(&key) {
-            return;
-        }
+    fn remove_subject(&self, subject: Value, key: &str) {
         let Some((endpoint, stream_id)) = self.subject_endpoint("remove_subject_endpoint") else { return };
+        if !self.inner.lock().unwrap().added.remove(key) {
+            return;
+        }
         let format = subject["format"].as_str().unwrap_or("").to_string();
         let body = serde_json::json!({"stream_id": stream_id, "subject": subject});
         match self.call("POST", &endpoint, Some(&body)) {

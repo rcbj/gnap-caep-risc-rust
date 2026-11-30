@@ -28,6 +28,20 @@ let done = client.finish_redirect(query, &[started.pending.as_ref().unwrap().id.
 
 `Client::resolve` loads the same document without starting a grant.
 
+## Threads and many users
+
+The library is meant to be shared by every request thread of a web application.
+
+- **`Client` is `Send + Sync`.** Build it once at start-up and share it, for example as `Arc<Client>`; every method takes `&self`. Grants in progress, the hashes already used and the discovered metadata are behind one lock. Never build a `Client` per request: grants in progress live in the instance that started them.
+- **A finish is consumed once.** Of any number of concurrent `finish_redirect` or `finish_push` calls carrying the same `hash` and `interact_ref`, exactly one continues the grant; the rest fail with `validation`. The match, the removal of the grant in progress and the record of the hash are one critical section.
+- **`finish_redirect` and `finish_push` block.** They make the continuation request on the caller's thread, and they SLEEP there for the continuation's `wait` and for each `too_fast` answer, never longer in all than `maxWaitSec`. So do `request_grant`, `request_client_grant`, `rotate`, `revoke` and `call`, which wait on the network. In an async server, call them from `spawn_blocking` (or the runtime's equivalent).
+- **Grants in progress are capped at 1000**; past that, the oldest is dropped.
+- **`Grant` is a value.** The library keeps no grant once it is returned. The application keeps each person's grant with that person's session and replaces it after `rotate` or `ensure_fresh` only while that session still exists, so a sign-out during a rotation stays signed out.
+- **`request_client_grant`** asks for a grant for the client itself (no interaction, no subject, no user). A Shared Signals receiver authenticates with that grant, never with a signed-in person's. iya-sts issues it to a trusted client instance (`gnapSkipInteraction` TRUE, which the install script sets).
+- **`SignalsReceiver` is `Clone + Send + Sync`**; clones share one receiver. `track`, `untrack`, `on`, `poll_once` and `verify` may be called from any thread. Concurrent `start` calls start one poll thread (the others return `Ok`), and `stop` waits for that thread; neither may be called from a handler or `on_end`, which run on the poll thread. `start` makes its network calls on the caller's thread, and a concurrent `stop` waits for it.
+- **Track by your own session id.** `TrackedSession::local_id` is what `on_end` hands back, so use the id your session store is keyed by. An event ends only the tracked sign-ins whose `idp_session`, person or email matches its subject; another person's sessions are never handed to `on_end`.
+- **Add and Remove Subject are decided per person, in order.** Each `track` and `untrack` decides from the tracked sign-ins as they are at that moment, under that person's own lock, so concurrent sign-ins and sign-outs of one person leave the transmitter following them exactly when a tracked sign-in of theirs remains.
+
 ## Signals
 
 `signals` omitted or `true` keeps CAEP and RISC on. The resolved configuration omits the key, fills `ssf` from `ssf.transmitter` or `transmitterIssuer`, and asks for `ssf.read` and `ssf.manage` when `access` does not say otherwise.
@@ -47,7 +61,7 @@ The receiver tells the transmitter which people it cares about (SSF 1.0 §8.1.3.
 - **Turning it off:** `ssf.addSubjects: false` (default `true`; `ReceiverOpt::add_subjects`) turns it off. A transmitter without the endpoints is not called, and with `signals: false` there is no receiver.
 - **The PEP's events:** with an embedded PEP that wants policy events, `start` also adds the application, `{format: opaque, id: <application>}`, first and never removes it. A stream that names people carries only events about them, and `pep-policies-changed` is about the application (the `application` member of its subject).
 - **Expired sign-ins:** a tracked sign-in that expires without being untracked keeps its person subscribed until another of their sign-ins ends.
-- **The demo:** it tracks every sign-in, not only the first.
+- **The demo:** it tracks every sign-in, not only the first, by the id its session cookie names.
 
 ## Credentials
 
@@ -136,6 +150,8 @@ docker compose up --build
 `PORT` defaults to 3000 and is the bind port. Loopback finish and display URLs follow `PORT`. Any other host is left as written. `PUBLIC_URL` or `--public-url` replaces the origin and keeps the path. `GET /healthz` returns `ok`. The home page has a sign-in control; `/login` starts a grant and `/callback` finishes it.
 
 Signed in, the top bar links the demo's pages (Demo home and, with the PEP, Attribute-protected and Order 42) and carries a user menu: the person's name, **Sign in with another account** and **Sign out** (`POST /logout`, which revokes the grant; it is nowhere else on the page). The name is the username the grant returned (the `account` subject identifier's user part, else the ID token assertion's `username` or `preferred_username`), else the email, and the subject identifier only when nothing else names the person. GNAP has no prompt to make iya-sts ask again, so **Sign in with another account** (`POST /login/another`) ends the sign-in here and returns to the sign-in page; iya-sts asks who you are unless it still holds a sign-on session for you.
+
+Several people can use the demo at once. Each request is served on one of 32 worker threads; a burst beyond the 128-connection queue is answered 503 at once rather than starting more threads. Each browser's sign-in is its own server-side session, named by the `gsid` cookie (`Secure` when the public URL or the finish URI is https). The Shared Signals receiver is started once and authenticates with its own grant, issued to the client with no person; it tracks each sign-in by that session's id, so a `session-revoked` about one person ends that person's sessions and leaves everyone else signed in. A rotation never brings back a session that was signed out while it ran.
 
 The signed-in page has three tabs, each block on them a collapsible pane, with a **Collapse all** / **Expand all** toggle:
 

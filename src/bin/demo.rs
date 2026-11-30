@@ -3,7 +3,7 @@
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use gnap_caep_risc::{Client, EndFn, Events, Grant, Person, ReceiverOpt, SignalEvent, SignalsReceiver, TrackedSession};
+use gnap_caep_risc::{Client, EndFn, Grant, Person, ReceiverOpt, SignalEvent, SignalsReceiver, TrackedSession};
 use rand::RngCore;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{sync_channel, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -30,7 +31,6 @@ struct State {
     /// The Shared Signals events received, oldest first, at most MAX_EVENTS.
     events: Vec<LiveEvent>,
     event_seq: u64,
-    latest: Option<Grant>,
     /// Per local session: the access token rotations seen.
     rotations: HashMap<String, Rotations>,
 }
@@ -51,7 +51,34 @@ struct Demo {
     port: String,
     secret: Vec<u8>,
     state: Mutex<State>,
+    /// Held while the client is built, so two first requests build (and
+    /// start the embedded PEP of) one client, not two.
+    client_init: Mutex<()>,
+    /// Held while the receiver is built and started, so two first sign-ins
+    /// start one receiver, not two.
+    receiver_init: Mutex<()>,
+    /// Held across "is the session still here? then track it" and across
+    /// "untrack it", so a sign-out racing the tracking of its own sign-in
+    /// never leaves a signed-out session tracked.
+    tracking: Mutex<()>,
+    /// The receiver's OWN grant, issued to this client (no person): what
+    /// it authenticates its Shared Signals calls with. Held across its
+    /// request and rotation, so one is fetched at a time.
+    receiver_grant: Mutex<Option<Grant>>,
 }
+
+/// What a finished sign-in asks the receiver to follow: the local session
+/// (the cookie's id) when the browser was signed in, the grant and the person.
+struct Watch {
+    sid: Option<String>,
+    grant: Grant,
+    person: Person,
+}
+
+/// Request threads. A burst of connections waits in the queue; past it a
+/// connection is answered 503 at once, so a burst cannot exhaust threads.
+const WORKERS: usize = 32;
+const QUEUE: usize = 128;
 
 struct Request {
     method: String,
@@ -69,7 +96,7 @@ struct Outgoing {
 
 struct Outcome {
     outgoing: Outgoing,
-    watch: Option<(Grant, Person)>,
+    watch: Option<Watch>,
 }
 
 fn main() {
@@ -92,14 +119,39 @@ fn main() {
         }
     };
     println!("gnap-caep-risc demo on port {port_n}, configuration {}", demo.config_path.display());
-    for conn in listener.incoming() {
-        let Ok(stream) = conn else { continue };
+    run(demo, listener, WORKERS, QUEUE);
+}
+
+/// Serves `listener` on `workers` threads, each request on its own worker,
+/// so a slow request never holds up another browser's. A connection that
+/// finds the queue full is answered 503 and closed.
+fn run(demo: Arc<Demo>, listener: TcpListener, workers: usize, queue: usize) {
+    let (tx, rx) = sync_channel::<TcpStream>(queue);
+    let rx = Arc::new(Mutex::new(rx));
+    for index in 0..workers {
+        let rx = Arc::clone(&rx);
         let demo = Arc::clone(&demo);
-        thread::spawn(move || {
+        let spawned = thread::Builder::new().name(format!("demo-{index}")).spawn(move || loop {
+            let next = rx.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).recv();
+            let Ok(stream) = next else { return };
             if let Err(err) = serve(&demo, stream) {
                 eprintln!("{err}");
             }
         });
+        if let Err(err) = spawned {
+            eprintln!("demo worker {index}: {err}");
+        }
+    }
+    for conn in listener.incoming() {
+        let Ok(stream) = conn else { continue };
+        match tx.try_send(stream) {
+            Ok(()) => {}
+            Err(TrySendError::Full(mut stream)) => {
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-type: text/plain\r\nretry-after: 1\r\ncontent-length: 5\r\nconnection: close\r\n\r\nbusy\n");
+            }
+            Err(TrySendError::Disconnected(_)) => return,
+        }
     }
 }
 
@@ -141,7 +193,11 @@ impl Demo {
             public_given: given,
             port,
             secret,
-            state: Mutex::new(State { client: None, client_err: String::new(), sessions: HashMap::new(), receiver: None, receiver_state: "not started (nobody has signed in)".into(), events: Vec::new(), event_seq: 0, latest: None, rotations: HashMap::new() }),
+            state: Mutex::new(State { client: None, client_err: String::new(), sessions: HashMap::new(), receiver: None, receiver_state: "not started (nobody has signed in)".into(), events: Vec::new(), event_seq: 0, rotations: HashMap::new() }),
+            client_init: Mutex::new(()),
+            receiver_init: Mutex::new(()),
+            tracking: Mutex::new(()),
+            receiver_grant: Mutex::new(None),
         }
     }
 
@@ -164,6 +220,12 @@ impl Demo {
     }
 
     fn ensure_client(&self) -> Result<Arc<Client>, String> {
+        if let Some(client) = self.state.lock().unwrap().client.clone() {
+            return Ok(client);
+        }
+        // One builder at a time: `Client::create` starts the embedded PEP,
+        // and two concurrent first requests would start two.
+        let _building = self.client_init.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(client) = self.state.lock().unwrap().client.clone() {
             return Ok(client);
         }
@@ -412,15 +474,14 @@ impl Demo {
         }
     }
 
-    /// Puts a rotated grant in the session (and, when it was the one the
-    /// receiver authorizes its calls with, there too), and counts it.
+    /// Puts a rotated grant in the session, and counts it. Only while the
+    /// session is still there: one signed out (or ended by an event) while
+    /// the rotation ran stays signed out.
     fn replace_grant(&self, sid: &str, mut session: SessionRecord, grant: Grant) -> SessionRecord {
         let mut state = self.state.lock().unwrap();
-        if state.latest.as_ref().is_some_and(|latest| latest.access_token == session.grant.access_token) {
-            state.latest = Some(grant.clone());
-        }
         session.grant = grant;
-        state.sessions.insert(sid.to_string(), session.clone());
+        let Some(current) = state.sessions.get_mut(sid) else { return session };
+        *current = session.clone();
         let entry = state.rotations.entry(sid.to_string()).or_default();
         entry.count += 1;
         entry.last = Some(now_secs());
@@ -459,7 +520,7 @@ impl Demo {
             vec![
                 ("location".into(), "/?another=1".into()),
                 ("cache-control".into(), "no-store".into()),
-                ("set-cookie".into(), "gsid=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax".into()),
+                ("set-cookie".into(), format!("gsid=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax{}", self.secure_attr())),
             ],
             Vec::new(),
         )
@@ -569,14 +630,28 @@ impl Demo {
         state.events.push(live);
         let over = state.events.len().saturating_sub(MAX_EVENTS);
         state.events.drain(..over);
-        if event.event_type != Events::SESSION_REVOKED || state.sessions.is_empty() {
-            return;
+        // Every event is shown to every signed-in browser; only `on_end`
+        // ends sessions, and only those the receiver matched to the event's
+        // subject (the receiver tracks each sign-in by its cookie's id).
+    }
+
+    /// Ends the local sessions the receiver matched to an event's subject.
+    fn end_sessions(&self, ids: &[String]) {
+        let mut state = self.state.lock().unwrap();
+        for id in ids {
+            state.sessions.remove(id);
+            state.rotations.remove(id);
         }
-        // on_end removes sessions by the tracked local id. This demo tracks the grant id, or the
-        // subject, and the browser cookie names a different id, so session-revoked can arrive while
-        // that one session is still signed in. End it.
-        println!("ssf: session-revoked left the cookie session signed in; the receiver tracks the grant id, not that cookie, so ending this demo's one session");
-        state.sessions.clear();
+    }
+
+    /// `; Secure` when this demo is reached over https (its public URL or
+    /// its finish URI), so the session cookie never travels in the clear.
+    fn secure_attr(&self) -> &'static str {
+        if self.public_url.starts_with("https:") {
+            return "; Secure";
+        }
+        let finish = self.state.lock().unwrap().client.as_ref().and_then(|client| client.config.finish_uri.clone()).unwrap_or_default();
+        if finish.starts_with("https:") { "; Secure" } else { "" }
     }
 
     fn login(self: &Arc<Self>) -> Outcome {
@@ -589,7 +664,7 @@ impl Demo {
             Err(err) => return self.fail_page(&err.to_string(), Vec::new()),
         };
         if let Some(grant) = started.grant {
-            return reply_only(self.place(&grant, None));
+            return reply_only(self.place(&grant, None).0);
         }
         let Some(pending) = started.pending else {
             return self.fail_page("the grant response has neither an interaction nor an access token", Vec::new());
@@ -627,13 +702,19 @@ impl Demo {
             println!("sign-in refused: the grant has no subject");
             return self.fail_page("the grant has no subject", vec![("set-cookie".into(), clear)]);
         };
-        Outcome { outgoing: self.place(&done.grant, Some(clear)), watch: Some((done.grant, person)) }
+        // The browser keeps ONE sign-in: one it already had is ended (untracked and its grant
+        // revoked) before the new session replaces its cookie, never left signed in behind it.
+        self.end_session(req);
+        let (outgoing, sid) = self.place(&done.grant, Some(clear));
+        Outcome { outgoing, watch: Some(Watch { sid: Some(sid), grant: done.grant, person }) }
     }
 
-    fn place(&self, grant: &Grant, extra: Option<String>) -> Outgoing {
+    /// Signs this browser in: a new local session, inserted BEFORE the
+    /// receiver is asked to track it. Answers the redirect and the id.
+    fn place(&self, grant: &Grant, extra: Option<String>) -> (Outgoing, String) {
         let local = random_token();
         self.state.lock().unwrap().sessions.insert(local.clone(), SessionRecord { person: grant.subject.clone(), grant: grant.clone() });
-        let mut cookies = vec![format!("gsid={}; Path=/; HttpOnly; SameSite=Lax", self.seal(&serde_json::json!({"id": local})))];
+        let mut cookies = vec![format!("gsid={}; Path=/; HttpOnly; SameSite=Lax{}", self.seal(&serde_json::json!({"id": local})), self.secure_attr())];
         if let Some(extra) = extra {
             cookies.push(extra);
         }
@@ -641,7 +722,7 @@ impl Demo {
         for cookie in cookies {
             headers.push(("set-cookie".into(), cookie));
         }
-        Outgoing { status: 303, headers, body: Vec::new() }
+        (Outgoing { status: 303, headers, body: Vec::new() }, local)
     }
 
     fn logout(&self, req: &Request) -> Outcome {
@@ -651,7 +732,7 @@ impl Demo {
             vec![
                 ("location".into(), "/".into()),
                 ("cache-control".into(), "no-store".into()),
-                ("set-cookie".into(), "gsid=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax".into()),
+                ("set-cookie".into(), format!("gsid=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax{}", self.secure_attr())),
             ],
             Vec::new(),
         )
@@ -670,11 +751,11 @@ impl Demo {
             (session, receiver)
         };
         let Some(session) = session else { return };
-        if let Some(receiver) = receiver {
-            if let Some(grant_id) = session.grant.grant_id.as_deref() {
-                if !grant_id.is_empty() {
-                    receiver.untrack(grant_id);
-                }
+        {
+            let _tracking = self.tracking.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let receiver = receiver.or_else(|| self.state.lock().unwrap().receiver.clone());
+            if let Some(receiver) = receiver {
+                receiver.untrack(id);
             }
         }
         if let Ok(client) = self.ensure_client() {
@@ -701,7 +782,8 @@ impl Demo {
             Ok(done) => done,
             Err(err) => return json_err(&err.to_string()),
         };
-        let watch = done.grant.subject.clone().map(|person| (done.grant, person));
+        // A push signs no browser in: the receiver follows the grant itself.
+        let watch = done.grant.subject.clone().map(|person| Watch { sid: None, grant: done.grant, person });
         Outcome { outgoing: Outgoing { status: 204, headers: vec![("cache-control".into(), "no-store".into())], body: Vec::new() }, watch }
     }
 
@@ -724,42 +806,42 @@ impl Demo {
         Some((transmitter, interval))
     }
 
-    fn watch(self: &Arc<Self>, grant: &Grant, person: &Person) {
-        let running = {
-            let mut state = self.state.lock().unwrap();
-            state.latest = Some(grant.clone());
-            state.receiver.clone()
-        };
-        // Every sign-in is tracked, not only the one that started the
-        // receiver: tracking is what tells the transmitter (Add Subject)
-        // that this person is signed in here.
-        if let Some(receiver) = running {
-            receiver.track(tracked(grant, person));
-            return;
+    /// Follows a finished sign-in: starts the receiver once, then tracks
+    /// the sign-in by its local session id, so an event about this person
+    /// ends this browser's session and nobody else's.
+    fn watch(self: &Arc<Self>, watch: &Watch) {
+        let Some(receiver) = self.receiver() else { return };
+        let session = tracked(watch.sid.as_deref(), &watch.grant, &watch.person);
+        let _tracking = self.tracking.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(sid) = &watch.sid {
+            // Signed out (or ended by an event) before it was tracked: leave it.
+            if !self.state.lock().unwrap().sessions.contains_key(sid) {
+                return;
+            }
+        }
+        receiver.track(session);
+    }
+
+    /// The running receiver, started on first use. One at a time: two
+    /// first sign-ins start one receiver.
+    fn receiver(self: &Arc<Self>) -> Option<SignalsReceiver> {
+        if let Some(receiver) = self.state.lock().unwrap().receiver.clone() {
+            return Some(receiver);
+        }
+        let _starting = self.receiver_init.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(receiver) = self.state.lock().unwrap().receiver.clone() {
+            return Some(receiver);
         }
         let Some((transmitter, interval)) = self.signals_wanted() else {
             self.state.lock().unwrap().receiver_state = "not configured (signals are off, or no ssf.transmitter)".into();
-            return;
+            return None;
         };
-        let Ok(client) = self.ensure_client() else { return };
+        let client = self.ensure_client().ok()?;
         let demo_end = Arc::clone(self);
-        let on_end: Arc<EndFn> = Arc::new(move |ids, _event| {
-            let mut state = demo_end.state.lock().unwrap();
-            for id in ids {
-                state.sessions.remove(id);
-            }
-        });
+        let on_end: Arc<EndFn> = Arc::new(move |ids, _event| demo_end.end_sessions(ids));
         let demo_headers = Arc::clone(self);
         let mut opt = ReceiverOpt::new(transmitter.clone(), on_end);
-        opt.set_headers(move |method, url, body| {
-            let latest = demo_headers.state.lock().unwrap().latest.clone();
-            let Some(latest) = latest else { return Vec::new() };
-            let Ok(current) = demo_headers.ensure_client() else { return Vec::new() };
-            match current.authorization_headers(&latest, method, url, body) {
-                Ok(map) => map.into_iter().collect(),
-                Err(_) => Vec::new(),
-            }
-        });
+        opt.set_headers(move |method, url, body| demo_headers.receiver_headers(method, url, body));
         opt.tls = client.tls();
         opt.poll_interval_ms = interval;
         opt.add_subjects = client.config.ssf.as_ref().map_or(true, |ssf| ssf.add_subjects);
@@ -772,7 +854,7 @@ impl Demo {
             Err(err) => {
                 println!("ssf: not started: {err}");
                 self.state.lock().unwrap().receiver_state = format!("not running: {err}");
-                return;
+                return None;
             }
         };
         let demo_events = Arc::clone(self);
@@ -780,13 +862,43 @@ impl Demo {
         if let Err(err) = receiver.start() {
             println!("ssf: not started: {err}");
             self.state.lock().unwrap().receiver_state = format!("not running: {err}");
-            return;
+            return None;
         }
         let stream_id = receiver.stream().and_then(|stream| stream.get("stream_id").and_then(|item| item.as_str()).map(|id| id.to_string())).unwrap_or_default();
-        receiver.track(tracked(grant, person));
         let mut state = self.state.lock().unwrap();
         state.receiver_state = format!("polling stream {stream_id} at {transmitter}");
-        state.receiver = Some(receiver);
+        state.receiver = Some(receiver.clone());
+        Some(receiver)
+    }
+
+    /// The headers of one Shared Signals call: the receiver's OWN grant,
+    /// issued to this client with no person (never a signed-in user's),
+    /// requested on first use and rotated before it expires. One fetch at a
+    /// time; the call itself is made outside the lock.
+    fn receiver_headers(&self, method: &str, url: &str, body: Option<&str>) -> Vec<(String, String)> {
+        let Ok(client) = self.ensure_client() else { return Vec::new() };
+        let grant = {
+            let mut held = self.receiver_grant.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let next = match held.as_ref() {
+                Some(grant) => client.ensure_fresh(grant).or_else(|_| client.request_client_grant(None)),
+                None => client.request_client_grant(None),
+            };
+            match next {
+                Ok(grant) => {
+                    *held = Some(grant.clone());
+                    grant
+                }
+                Err(err) => {
+                    println!("ssf: no grant for the receiver: {err}");
+                    *held = None;
+                    return Vec::new();
+                }
+            }
+        };
+        match client.authorization_headers(&grant, method, url, body) {
+            Ok(map) => map.into_iter().collect(),
+            Err(_) => Vec::new(),
+        }
     }
 
     fn session(&self, req: &Request) -> Option<SessionRecord> {
@@ -864,8 +976,8 @@ fn serve(demo: &Arc<Demo>, mut stream: TcpStream) -> std::io::Result<()> {
         Err(_) => demo.html(500, "Error", "<h1>Something went wrong</h1><p><a href=\"/\">Home</a></p>", Vec::new()),
     };
     write_response(&mut stream, &outcome.outgoing)?;
-    if let Some((grant, person)) = outcome.watch {
-        demo.watch(&grant, &person);
+    if let Some(watch) = outcome.watch {
+        demo.watch(&watch);
     }
     Ok(())
 }
@@ -1101,12 +1213,15 @@ fn pep_fragment(client: Option<&Client>) -> String {
     out
 }
 
-/// What the receiver follows for one sign-in: the grant (its id, else the
-/// subject) and the person, whose subject `track` adds at the transmitter.
-fn tracked(grant: &Grant, person: &Person) -> TrackedSession {
-    let local = match grant.grant_id.as_deref() {
-        Some(id) if !id.is_empty() => id.to_string(),
-        _ => person.sub.clone(),
+/// What the receiver follows for one sign-in: the local session id (the
+/// cookie's, which is what `on_end` removes), or for a push with no browser
+/// the grant (its id, else the subject); and the person, whose subject
+/// `track` adds at the transmitter and events are matched against.
+fn tracked(sid: Option<&str>, grant: &Grant, person: &Person) -> TrackedSession {
+    let local = match (sid, grant.grant_id.as_deref()) {
+        (Some(sid), _) => sid.to_string(),
+        (None, Some(id)) if !id.is_empty() => format!("push:{id}"),
+        _ => format!("push:{}", person.sub),
     };
     TrackedSession { local_id: local, person: Some(person.sub.clone()), email: person.email.clone(), idp_session: person.sid.clone(), expires_at: grant.expires_at }
 }
@@ -2080,6 +2195,166 @@ mod tests {
         assert!(html.contains("<details class=\"card pane\" id=\"pep-problems\" open>"), "the problem is a pane too");
         let v = pep_json(Some(&client));
         assert_eq!((v["enabled"].clone(), v["mode"].clone(), v["decisions"]["unavailable"].clone()), (Value::Bool(true), Value::from("central"), Value::from(1)));
+    }
+
+    // ---- Concurrency: several browsers at once (#47) ----
+
+    /// A demo with no configuration, and `n` browsers signed in as different people.
+    fn many_signed_in(tag: &str, public: &str, n: usize) -> (Arc<Demo>, Vec<Vec<(String, String)>>) {
+        let mut demo = Demo::new(public.into(), true, "1".into());
+        demo.config_path = std::env::temp_dir().join(format!("gnap-demo-none-{tag}-{}", std::process::id())).join("gnap.json");
+        demo.public_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("demo/public");
+        let mut jars = Vec::new();
+        for i in 0..n {
+            let mut person = person_named(Some(&format!("user{i}")), serde_json::json!({"preferred_username": format!("user{i}")}));
+            person.sub = format!("urn:uuid:user-{i}");
+            demo.state.lock().unwrap().sessions.insert(format!("s-{i}"), record(Some(person), &format!("t{i}")));
+            jars.push(vec![("cookie".to_string(), format!("gsid={}", demo.seal(&serde_json::json!({"id": format!("s-{i}")}))))]);
+        }
+        (Arc::new(demo), jars)
+    }
+
+    /// One HTTP/1.1 GET over a fresh connection; the status and the body.
+    fn get(port: u16, path: &str, headers: &[(String, String)]) -> (u16, String) {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut head = format!("GET {path} HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: close\r\n");
+        for (name, value) in headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str("\r\n");
+        stream.write_all(head.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = stream.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let status = text.split_whitespace().nth(1).and_then(|code| code.parse().ok()).unwrap_or(0);
+        let body = text.split_once("\r\n\r\n").map(|(_, body)| body.to_string()).unwrap_or_default();
+        (status, body)
+    }
+
+    fn serving(demo: Arc<Demo>, workers: usize, queue: usize) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || run(demo, listener, workers, queue));
+        port
+    }
+
+    /// Eight browsers ask at once, while another connection stalls a worker: every request is
+    /// answered, in parallel, and each browser sees only its own session.
+    #[test]
+    fn concurrency_several_browsers_are_served_at_once_each_with_their_own_session() {
+        let (demo, jars) = many_signed_in("many", "http://127.0.0.1:1", 8);
+        let port = serving(demo, 4, 16);
+        // A connection that sends nothing holds one worker until its read times out.
+        let _stalled = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let started = std::time::Instant::now();
+        for _round in 0..5 {
+            let barrier = Arc::new(std::sync::Barrier::new(jars.len()));
+            let handles: Vec<_> = jars
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(i, jar)| {
+                    let barrier = barrier.clone();
+                    thread::spawn(move || {
+                        barrier.wait();
+                        (i, get(port, "/live-status", &jar))
+                    })
+                })
+                .collect();
+            for handle in handles {
+                let (i, (status, body)) = handle.join().unwrap();
+                assert_eq!(status, 200, "{body}");
+                let doc: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(doc["signedIn"], true);
+                assert_eq!(doc["subject"], format!("user{i}"), "browser {i} sees its own session");
+            }
+        }
+        assert!(started.elapsed() < Duration::from_secs(10), "served in parallel, not behind the stalled connection");
+        let (status, body) = get(port, "/live-status", &[]);
+        assert_eq!(status, 200);
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["signedIn"], false, "no cookie, no session");
+    }
+
+    /// A burst past the workers and the queue is answered 503 at once, not with a new thread.
+    #[test]
+    fn concurrency_a_burst_past_the_queue_is_answered_busy() {
+        let (demo, _jars) = many_signed_in("busy", "http://127.0.0.1:1", 1);
+        let port = serving(demo, 1, 1);
+        let first = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        thread::sleep(Duration::from_millis(150));
+        let second = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        thread::sleep(Duration::from_millis(150));
+        let (status, _) = get(port, "/healthz", &[]);
+        assert_eq!(status, 503);
+        drop((first, second));
+    }
+
+    fn revoked_event(sessions: &[&str]) -> SignalEvent {
+        SignalEvent {
+            event_type: gnap_caep_risc::Events::SESSION_REVOKED.into(),
+            payload: serde_json::json!({}),
+            subject: serde_json::Map::new(),
+            jti: "j1".into(),
+            sessions: sessions.iter().map(|s| s.to_string()).collect(),
+            ended: !sessions.is_empty(),
+            iat: None,
+            txn: None,
+        }
+    }
+
+    /// Regression (#47): any session-revoked cleared EVERY session, whoever it was about. Now
+    /// an event only shows; `on_end` ends the sessions the receiver matched, and no others.
+    #[test]
+    fn concurrency_a_session_revoked_for_a_ends_only_as_sessions() {
+        let (demo, _jars) = many_signed_in("revoked", "http://127.0.0.1:1", 3);
+        demo.remember_event(&revoked_event(&[]));
+        assert_eq!(demo.state.lock().unwrap().sessions.len(), 3, "an event matching nobody here ends nothing");
+        demo.remember_event(&revoked_event(&["s-0"]));
+        demo.end_sessions(&["s-0".to_string()]);
+        let mut left: Vec<String> = demo.state.lock().unwrap().sessions.keys().cloned().collect();
+        left.sort();
+        assert_eq!(left, vec!["s-1".to_string(), "s-2".to_string()]);
+        assert_eq!(demo.state.lock().unwrap().events.len(), 2, "every event is still shown");
+    }
+
+    /// Regression (#47): a rotation that finished after its session was signed out put the
+    /// session back. It must stay signed out.
+    #[test]
+    fn concurrency_a_rotation_never_brings_back_a_signed_out_session() {
+        let (demo, _jars) = many_signed_in("rotate", "http://127.0.0.1:1", 2);
+        let session = demo.state.lock().unwrap().sessions.get("s-0").cloned().unwrap();
+        demo.state.lock().unwrap().sessions.remove("s-0");
+        let mut rotated = session.grant.clone();
+        rotated.access_token = "rotated".into();
+        demo.replace_grant("s-0", session.clone(), rotated.clone());
+        assert!(!demo.state.lock().unwrap().sessions.contains_key("s-0"), "signed out stays signed out");
+        let other = demo.state.lock().unwrap().sessions.get("s-1").cloned().unwrap();
+        demo.replace_grant("s-1", other, rotated);
+        assert_eq!(demo.state.lock().unwrap().sessions.get("s-1").unwrap().grant.access_token, "rotated", "a live session takes it");
+    }
+
+    /// The tracked id is the session cookie's, so `on_end` removes exactly that browser.
+    #[test]
+    fn concurrency_a_sign_in_is_tracked_by_its_session_id() {
+        let (_demo, _jars) = many_signed_in("tracked", "http://127.0.0.1:1", 1);
+        let person = person_named(Some("alice"), serde_json::json!({}));
+        let grant = record(Some(person.clone()), "t").grant;
+        assert_eq!(tracked(Some("s-0"), &grant, &person).local_id, "s-0");
+        assert_eq!(tracked(None, &grant, &person).local_id, "push:g1");
+    }
+
+    /// Regression (#47): the session cookie never carried Secure. Over https it must.
+    #[test]
+    fn the_session_cookie_is_secure_over_https() {
+        let grant = record(None, "t").grant;
+        for (public, secure) in [("https://demo.example", true), ("http://127.0.0.1:1", false)] {
+            let (demo, _jars) = many_signed_in(if secure { "https" } else { "http" }, public, 0);
+            let (outgoing, _sid) = demo.place(&grant, None);
+            let cookie = outgoing.headers.iter().find(|(k, v)| k == "set-cookie" && v.starts_with("gsid=")).map(|(_, v)| v.clone()).unwrap();
+            assert_eq!(cookie.contains("; Secure"), secure, "{public}: {cookie}");
+        }
     }
 
     /// The demo's two PEP-protected pages through `dispatch`, with a `local`

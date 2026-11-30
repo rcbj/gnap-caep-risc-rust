@@ -314,9 +314,9 @@ fn polls_with_the_gnap_token_and_acknowledges() {
     let created = signed.lock().unwrap().iter().find(|item| item.0 == "POST" && item.1.ends_with("/ssf/stream")).cloned().unwrap();
     assert!(created.2.contains("\"delivery\""));
 
-    receiver.track(TrackedSession { local_id: "L-a1".into(), person: Some("urn:uuid:alice".into()), email: Some("alice@example.com".into()), idp_session: Some("IDP-A1".into()), expires_at: None });
-    receiver.track(TrackedSession { local_id: "L-a2".into(), person: Some("urn:uuid:alice".into()), email: Some("alice@example.com".into()), idp_session: Some("IDP-A2".into()), expires_at: None });
-    receiver.track(TrackedSession { local_id: "L-b1".into(), person: Some("urn:uuid:bob".into()), email: Some("bob@example.com".into()), idp_session: Some("IDP-B1".into()), expires_at: None });
+    receiver.track(TrackedSession { local_id: "L-a1".into(), person: Some("urn:uuid:alice".into()), email: Some("alice@example.com".into()), idp_session: Some("IDP-A1".into()), grant_id: None, expires_at: None });
+    receiver.track(TrackedSession { local_id: "L-a2".into(), person: Some("urn:uuid:alice".into()), email: Some("alice@example.com".into()), idp_session: Some("IDP-A2".into()), grant_id: None, expires_at: None });
+    receiver.track(TrackedSession { local_id: "L-b1".into(), person: Some("urn:uuid:bob".into()), email: Some("bob@example.com".into()), idp_session: Some("IDP-B1".into()), grant_id: None, expires_at: None });
     let iss = state.lock().unwrap().base.clone();
     let revoked = deliver(
         &state,
@@ -353,6 +353,39 @@ fn polls_with_the_gnap_token_and_acknowledges() {
     receiver.stop();
 }
 
+/// iya-sts names a revoked GNAP grant's session `gnap-grant:<id>` in `session-revoked`. It
+/// ends exactly the sign-ins holding that grant: not the person's other sign-ins, not anyone
+/// else's, and nothing for a grant no sign-in holds.
+#[test]
+fn session_revoked_for_a_grant_ends_exactly_the_sign_ins_holding_it() {
+    warm_keys();
+    let (_server, state, base) = start_transmitter();
+    let ended = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let ended_cb = ended.clone();
+    let mut opt = ReceiverOpt::new(base, Arc::new(move |ids, _event| ended_cb.lock().unwrap().push(ids.to_vec())));
+    opt.poll_interval_ms = 60_000;
+    opt.add_subjects = false;
+    opt.headers = Some(Arc::new(|_m, _u, _b| vec![("authorization".into(), "GNAP app-token".into())]));
+    let receiver = SignalsReceiver::new(opt).unwrap();
+    receiver.start().unwrap();
+    let alice = |local: &str, grant: &str| TrackedSession { local_id: local.into(), person: Some("urn:uuid:alice".into()), grant_id: Some(grant.into()), ..TrackedSession::default() };
+    receiver.track(alice("L-a1", "g-1"));
+    receiver.track(alice("L-a2", "g-2"));
+    receiver.track(TrackedSession { local_id: "L-b1".into(), person: Some("urn:uuid:bob".into()), grant_id: Some("g-3".into()), ..TrackedSession::default() });
+    let iss = state.lock().unwrap().base.clone();
+    let revoked = |grant: &str| json!({"format": "complex", "user": {"format": "iss_sub", "iss": iss, "sub": "urn:uuid:alice"}, "session": {"format": "opaque", "id": format!("gnap-grant:{grant}")}});
+    deliver(&state, Events::SESSION_REVOKED, revoked("g-1"), json!({}), rsa_key(), None, None);
+    receiver.poll_once().unwrap();
+    assert_eq!(ended.lock().unwrap().clone(), vec![vec!["L-a1".to_string()]], "only the sign-in holding g-1");
+    deliver(&state, Events::SESSION_REVOKED, revoked("g-9"), json!({}), rsa_key(), None, None);
+    receiver.poll_once().unwrap();
+    assert_eq!(ended.lock().unwrap().len(), 1, "a grant no sign-in holds ends nothing, not the person's other sign-ins");
+    let mut left: Vec<String> = receiver.tracked_sessions().into_iter().map(|one| one.local_id).collect();
+    left.sort();
+    assert_eq!(left, vec!["L-a2".to_string(), "L-b1".to_string()]);
+    receiver.stop();
+}
+
 /// The stub's signing key is a 2048-bit RSA key made on first use, which
 /// an unoptimised build under a parallel suite can take longer than the
 /// receiver's 15 s HTTP timeout to make while a `start` waits on `/jwks`.
@@ -374,7 +407,7 @@ fn subject_receiver(base: String, add_subjects: bool) -> (SignalsReceiver, Arc<M
 }
 
 fn sign_in(local_id: &str, person: &str) -> TrackedSession {
-    TrackedSession { local_id: local_id.into(), person: Some(person.into()), email: Some(format!("{person}@example.com")), idp_session: None, expires_at: None }
+    TrackedSession { local_id: local_id.into(), person: Some(person.into()), email: Some(format!("{person}@example.com")), idp_session: None, grant_id: None, expires_at: None }
 }
 
 fn calls(state: &Mutex<Tx>) -> Vec<(String, String)> {

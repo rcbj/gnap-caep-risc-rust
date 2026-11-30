@@ -533,14 +533,14 @@ fn a_receiver_adding_subjects_names_the_application_its_pep_hears_about() {
     tx.lock().unwrap().subject_endpoints = true;
     let local = client(pdp, json!({"ssf": {"transmitter": transmitter}}), json!({"mode": "local"}));
     let receiver = receiver_on(&transmitter, local.pep().cloned(), true);
-    receiver.track(crate::TrackedSession { local_id: "g1".into(), person: Some("alice".into()), email: None, idp_session: None, expires_at: None });
+    receiver.track(crate::TrackedSession { local_id: "g1".into(), person: Some("alice".into()), email: None, idp_session: None, grant_id: None, expires_at: None });
     receiver.start().unwrap();
     let application = json!({"format": "opaque", "id": "gnap-caep-risc-demo"});
     let calls = tx.lock().unwrap().subject_calls.clone();
     assert_eq!(calls[0], ("add".to_string(), json!({"stream_id": "s1", "subject": application, "verified": true})), "the application first: {calls:?}");
     assert_eq!(calls.len(), 2, "then the person tracked before start: {calls:?}");
     receiver.untrack("g1");
-    receiver.track(crate::TrackedSession { local_id: "g2".into(), person: Some("bob".into()), email: None, idp_session: None, expires_at: None });
+    receiver.track(crate::TrackedSession { local_id: "g2".into(), person: Some("bob".into()), email: None, idp_session: None, grant_id: None, expires_at: None });
     receiver.untrack("g2");
     let calls = tx.lock().unwrap().subject_calls.clone();
     assert_eq!(calls.len(), 5, "alice removed, bob added and removed: {calls:?}");

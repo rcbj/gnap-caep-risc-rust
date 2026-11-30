@@ -107,7 +107,7 @@ async function poll() {
     if (r.status === 401) return signedOut();
     const body = await r.json();
     for (const e of body.events) receive(e);
-    if (body.streamStatus && streamStatus) streamStatus.textContent = `${body.streamStatus.status} (${body.streamStatus.at})`;
+    if (body.streamStatus && streamStatus) streamStatus.textContent = `${body.streamStatus.status}, following ${body.streamStatus.tracking ?? 0} sign-in(s) (${body.streamStatus.at})`;
     setLive('live (polling every 3 s)');
   } catch {
     setLive('reconnecting…');

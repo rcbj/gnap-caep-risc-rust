@@ -129,7 +129,7 @@ pub(super) fn ec_pem() -> String {
 
 fn rsa_pem() -> String {
     use rsa::pkcs8::EncodePrivateKey as _;
-    rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap().to_pkcs8_pem(rsa::pkcs8::LineEnding::LF).unwrap().to_string()
+    rsa::RsaPrivateKey::new(&mut rand::rng(), 2048).unwrap().to_pkcs8_pem(rsa::pkcs8::LineEnding::LF).unwrap().to_string()
 }
 
 /// A client configuration on the stub's realm, with a `pep` section whose

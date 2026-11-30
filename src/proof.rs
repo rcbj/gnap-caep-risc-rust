@@ -5,7 +5,7 @@ use crate::codec::{b64std, b64url, dump, sha256};
 use crate::error::Error;
 use crate::keys::{sign, ClientKey};
 use crate::urlutil::href;
-use rand::RngCore;
+use rand::Rng;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -34,7 +34,7 @@ pub fn sign_request(key: &ClientKey, method: &str, raw_url: &str, headers: &Hash
         components.push("authorization".into());
     }
     let mut nonce = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut nonce);
+    rand::rng().fill_bytes(&mut nonce);
     let created = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let covered = components.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(" ");
     let serialised = format!("({covered});created={created};nonce={};keyid={};tag=\"gnap\"", sf(&b64url(&nonce)), sf(&key.kid));

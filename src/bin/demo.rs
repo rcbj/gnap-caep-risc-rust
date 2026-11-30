@@ -4,7 +4,7 @@
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use gnap_caep_risc::{Client, EndFn, Grant, Person, ReceiverOpt, SignalEvent, SignalsReceiver, TrackedSession};
-use rand::RngCore;
+use rand::Rng;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -184,10 +184,10 @@ impl Demo {
             if !env.is_empty() {
                 secret = env.into_bytes();
             } else {
-                rand::thread_rng().fill_bytes(&mut secret);
+                rand::rng().fill_bytes(&mut secret);
             }
         } else {
-            rand::thread_rng().fill_bytes(&mut secret);
+            rand::rng().fill_bytes(&mut secret);
         }
         let config_path = std::env::var("GNAP_CONFIG").unwrap_or_else(|_| "demo/gnap.json".into());
         let config_path = PathBuf::from(config_path);
@@ -1761,7 +1761,7 @@ fn escape(value: &str) -> String {
 
 fn random_token() -> String {
     let mut buf = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut buf);
+    rand::rng().fill_bytes(&mut buf);
     URL_SAFE_NO_PAD.encode(buf)
 }
 

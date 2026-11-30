@@ -147,14 +147,23 @@ fn supported_algs() -> &'static str {
     "RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, ES512, EdDSA, Ed25519"
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct TrackedSession {
     pub local_id: String,
     pub person: Option<String>,
     pub email: Option<String>,
     pub idp_session: Option<String>,
+    /// The GNAP grant this sign-in holds (`Grant::grant_id`). iya-sts names
+    /// a revoked grant's session `gnap-grant:<id>` in `session-revoked`, so
+    /// that event ends exactly the sign-ins holding the grant.
+    pub grant_id: Option<String>,
     pub expires_at: Option<f64>,
 }
+
+/// The prefix iya-sts gives a GNAP grant's id where an event names a
+/// session (`gnap-grant:<id>`), so it is never mistaken for a sign-on
+/// session id of the same bytes.
+pub const GRANT_SESSION_PREFIX: &str = "gnap-grant:";
 
 struct Index {
     sessions: Vec<TrackedSession>,
@@ -481,6 +490,14 @@ impl SignalsReceiver {
             self.shared.subject_gone(&old);
         }
         self.shared.subject_added(&session);
+    }
+
+    /// The sign-ins followed now (expired ones are not), as a host's status
+    /// page shows them.
+    pub fn tracked_sessions(&self) -> Vec<TrackedSession> {
+        let inner = self.shared.inner.lock().unwrap();
+        let now = now_ms();
+        inner.index.sessions.iter().filter(|one| one.expires_at.map(|at| at > now).unwrap_or(true)).cloned().collect()
     }
 
     /// Stops following a local sign-in. When it was the person's last one,
@@ -999,7 +1016,10 @@ impl Shared {
         }
         let mut inner = self.inner.lock().unwrap();
         if let Some(idp) = subject.get("idp_session").and_then(|v| v.as_str()) {
-            let found = inner.index.find(|session| session.idp_session.as_deref() == Some(idp));
+            // The session an event names is a sign-on session at the provider, or a GNAP grant
+            // (`gnap-grant:<id>`), which only the sign-ins holding that grant match.
+            let grant = idp.strip_prefix(GRANT_SESSION_PREFIX).filter(|id| !id.is_empty());
+            let found = inner.index.find(|session| session.idp_session.as_deref() == Some(idp) || grant.is_some_and(|id| session.grant_id.as_deref() == Some(id)));
             if !found.is_empty() || kind == Events::SESSION_REVOKED {
                 return found;
             }

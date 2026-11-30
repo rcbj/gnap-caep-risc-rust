@@ -25,7 +25,13 @@ struct SessionRecord {
 struct State {
     client: Option<Arc<Client>>,
     client_err: String,
+    /// The sign-ins, by their local session id (what the receiver tracks).
     sessions: HashMap<String, SessionRecord>,
+    /// Each browser's ONE sign-in: the browser id its `gsid` cookie names,
+    /// to the local session id it holds now. A browser never has two: the
+    /// sign-in that finishes replaces the one it had, and the replaced one
+    /// is ended, untracked and revoked.
+    browsers: HashMap<String, String>,
     receiver: Option<SignalsReceiver>,
     receiver_state: String,
     /// The Shared Signals events received, oldest first, at most MAX_EVENTS.
@@ -193,7 +199,7 @@ impl Demo {
             public_given: given,
             port,
             secret,
-            state: Mutex::new(State { client: None, client_err: String::new(), sessions: HashMap::new(), receiver: None, receiver_state: "not started (nobody has signed in)".into(), events: Vec::new(), event_seq: 0, rotations: HashMap::new() }),
+            state: Mutex::new(State { client: None, client_err: String::new(), sessions: HashMap::new(), browsers: HashMap::new(), receiver: None, receiver_state: "not started (nobody has signed in)".into(), events: Vec::new(), event_seq: 0, rotations: HashMap::new() }),
             client_init: Mutex::new(()),
             receiver_init: Mutex::new(()),
             tracking: Mutex::new(()),
@@ -286,7 +292,7 @@ impl Demo {
             ("GET", "/pep-status.html") => self.pep_status_page(req, true),
             ("GET", "/") => self.home(req),
             ("GET", "/live-status") => self.live_status(req),
-            ("GET", "/login") => self.login(),
+            ("GET", "/login") => self.login(req),
             ("GET", "/callback") => self.callback(req),
             ("POST", "/logout") => self.logout(req),
             ("POST", "/gnap/push") => self.push(req),
@@ -535,9 +541,14 @@ impl Demo {
             return json_reply(401, serde_json::json!({"signedIn": false}));
         }
         let after = req.query.get("after").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-        let state = self.state.lock().unwrap();
-        let events: Vec<Value> = state.events.iter().filter(|e| e.id > after).map(event_json).collect();
-        json_reply(200, serde_json::json!({"events": events, "streamStatus": {"status": state.receiver_state, "at": utc(now_secs())}}))
+        let (events, status, receiver) = {
+            let state = self.state.lock().unwrap();
+            let events: Vec<Value> = state.events.iter().filter(|e| e.id > after).map(event_json).collect();
+            (events, state.receiver_state.clone(), state.receiver.clone())
+        };
+        // How many sign-ins the receiver follows, read outside the demo's lock.
+        let tracking = receiver.map_or(0, |receiver| receiver.tracked_sessions().len());
+        json_reply(200, serde_json::json!({"events": events, "streamStatus": {"status": status, "tracking": tracking, "at": utc(now_secs())}}))
     }
 
     /// `POST /signals/verify`: asks the transmitter for a verification event
@@ -642,6 +653,7 @@ impl Demo {
             state.sessions.remove(id);
             state.rotations.remove(id);
         }
+        state.browsers.retain(|_, local| !ids.contains(local));
     }
 
     /// `; Secure` when this demo is reached over https (its public URL or
@@ -654,7 +666,7 @@ impl Demo {
         if finish.starts_with("https:") { "; Secure" } else { "" }
     }
 
-    fn login(self: &Arc<Self>) -> Outcome {
+    fn login(self: &Arc<Self>, req: &Request) -> Outcome {
         let client = match self.ensure_client() {
             Ok(client) => client,
             Err(err) => return self.fail_page(&err, Vec::new()),
@@ -663,13 +675,17 @@ impl Demo {
             Ok(started) => started,
             Err(err) => return self.fail_page(&err.to_string(), Vec::new()),
         };
+        // The browser keeps its id across sign-ins (a new one for a browser
+        // that has none), and the sign-in in progress carries it to the
+        // callback, so every sign-in this browser finishes lands on it.
+        let browser = self.browser_id(req).unwrap_or_else(random_token);
         if let Some(grant) = started.grant {
-            return reply_only(self.place(&grant, None).0);
+            return reply_only(self.place(&browser, &grant, None).0);
         }
         let Some(pending) = started.pending else {
             return self.fail_page("the grant response has neither an interaction nor an access token", Vec::new());
         };
-        let sealed = self.seal(&serde_json::json!({"ids": [pending.id]}));
+        let sealed = self.seal(&serde_json::json!({"ids": [pending.id], "browser": browser}));
         let secure = if client.config.finish_uri.as_deref().unwrap_or("").starts_with("https:") { "; Secure" } else { "" };
         let cookie = format!("gpending={sealed}; Path=/callback; Max-Age=600; HttpOnly; SameSite=Lax{secure}");
         reply(
@@ -677,10 +693,24 @@ impl Demo {
             vec![
                 ("location".into(), started.redirect_url.unwrap_or_default()),
                 ("set-cookie".into(), cookie),
+                ("set-cookie".into(), self.browser_cookie(&browser)),
                 ("cache-control".into(), "no-store".into()),
             ],
             Vec::new(),
         )
+    }
+
+    /// The `gsid` cookie: it names the browser, never one sign-in, so two
+    /// sign-ins finishing at once both answer the same cookie and the
+    /// browser is left holding the one sign-in the server kept.
+    fn browser_cookie(&self, browser: &str) -> String {
+        format!("gsid={}; Path=/; HttpOnly; SameSite=Lax{}", self.seal(&serde_json::json!({"browser": browser})), self.secure_attr())
+    }
+
+    /// The browser id the request's `gsid` cookie names, signed in or not.
+    fn browser_id(&self, req: &Request) -> Option<String> {
+        let opened = self.unseal(cookie_value(&req.headers, "gsid"))?;
+        opened.get("browser").and_then(|item| item.as_str()).filter(|id| !id.is_empty()).map(str::to_string)
     }
 
     fn callback(self: &Arc<Self>, req: &Request) -> Outcome {
@@ -702,19 +732,35 @@ impl Demo {
             println!("sign-in refused: the grant has no subject");
             return self.fail_page("the grant has no subject", vec![("set-cookie".into(), clear)]);
         };
-        // The browser keeps ONE sign-in: one it already had is ended (untracked and its grant
-        // revoked) before the new session replaces its cookie, never left signed in behind it.
-        self.end_session(req);
-        let (outgoing, sid) = self.place(&done.grant, Some(clear));
+        // The browser the sign-in was started in. `place` swaps it onto the new sign-in and ends
+        // the one it held (untracked, its grant revoked): a browser keeps ONE sign-in, also when
+        // two finish at once.
+        let browser = pending.as_ref().and_then(|p| p.get("browser")).and_then(|b| b.as_str()).filter(|b| !b.is_empty()).map(str::to_string).or_else(|| self.browser_id(req)).unwrap_or_else(random_token);
+        let (outgoing, sid) = self.place(&browser, &done.grant, Some(clear));
         Outcome { outgoing, watch: Some(Watch { sid: Some(sid), grant: done.grant, person }) }
     }
 
-    /// Signs this browser in: a new local session, inserted BEFORE the
-    /// receiver is asked to track it. Answers the redirect and the id.
-    fn place(&self, grant: &Grant, extra: Option<String>) -> (Outgoing, String) {
+    /// Signs `browser` in: a new local session, inserted BEFORE the receiver
+    /// is asked to track it, and the browser moved onto it in the same
+    /// critical section. The sign-in the browser held is ended (untracked,
+    /// its grant revoked): of two sign-ins finishing at once in one browser,
+    /// the browser keeps the one placed last and the other is cleaned up.
+    /// Answers the redirect and the new session's id.
+    fn place(&self, browser: &str, grant: &Grant, extra: Option<String>) -> (Outgoing, String) {
         let local = random_token();
-        self.state.lock().unwrap().sessions.insert(local.clone(), SessionRecord { person: grant.subject.clone(), grant: grant.clone() });
-        let mut cookies = vec![format!("gsid={}; Path=/; HttpOnly; SameSite=Lax{}", self.seal(&serde_json::json!({"id": local})), self.secure_attr())];
+        let replaced = {
+            let mut state = self.state.lock().unwrap();
+            state.sessions.insert(local.clone(), SessionRecord { person: grant.subject.clone(), grant: grant.clone() });
+            let old = state.browsers.insert(browser.to_string(), local.clone()).filter(|old| *old != local);
+            old.and_then(|old| {
+                state.rotations.remove(&old);
+                state.sessions.remove(&old).map(|session| (old, session))
+            })
+        };
+        if let Some((old, session)) = replaced {
+            self.retire(&old, &session);
+        }
+        let mut cookies = vec![self.browser_cookie(browser)];
         if let Some(extra) = extra {
             cookies.push(extra);
         }
@@ -741,19 +787,25 @@ impl Demo {
     /// Ends this browser's sign-in: the local session goes, the receiver
     /// stops tracking its grant, and the grant is revoked at iya-sts.
     fn end_session(&self, req: &Request) {
-        let Some(opened) = self.unseal(cookie_value(&req.headers, "gsid")) else { return };
-        let Some(id) = opened.get("id").and_then(|item| item.as_str()) else { return };
-        let (session, receiver) = {
+        let Some(browser) = self.browser_id(req) else { return };
+        let ended = {
             let mut state = self.state.lock().unwrap();
-            let session = state.sessions.remove(id);
-            state.rotations.remove(id);
-            let receiver = state.receiver.clone();
-            (session, receiver)
+            state.browsers.remove(&browser).and_then(|id| {
+                state.rotations.remove(&id);
+                state.sessions.remove(&id).map(|session| (id, session))
+            })
         };
-        let Some(session) = session else { return };
+        if let Some((id, session)) = ended {
+            self.retire(&id, &session);
+        }
+    }
+
+    /// Cleans up a sign-in already taken out of the session store: the
+    /// receiver stops tracking it, and its grant is revoked at iya-sts.
+    fn retire(&self, id: &str, session: &SessionRecord) {
         {
             let _tracking = self.tracking.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let receiver = receiver.or_else(|| self.state.lock().unwrap().receiver.clone());
+            let receiver = self.state.lock().unwrap().receiver.clone();
             if let Some(receiver) = receiver {
                 receiver.untrack(id);
             }
@@ -908,9 +960,10 @@ impl Demo {
 
     /// The local session id the browser's cookie names, when that session exists.
     fn session_id(&self, req: &Request) -> Option<String> {
-        let opened = self.unseal(cookie_value(&req.headers, "gsid"))?;
-        let id = opened.get("id").and_then(|item| item.as_str())?.to_string();
-        self.state.lock().unwrap().sessions.contains_key(&id).then_some(id)
+        let browser = self.browser_id(req)?;
+        let state = self.state.lock().unwrap();
+        let id = state.browsers.get(&browser)?.clone();
+        state.sessions.contains_key(&id).then_some(id)
     }
 
     fn seal(&self, payload: &Value) -> String {
@@ -1223,7 +1276,7 @@ fn tracked(sid: Option<&str>, grant: &Grant, person: &Person) -> TrackedSession 
         (None, Some(id)) if !id.is_empty() => format!("push:{id}"),
         _ => format!("push:{}", person.sub),
     };
-    TrackedSession { local_id: local, person: Some(person.sub.clone()), email: person.email.clone(), idp_session: person.sid.clone(), expires_at: grant.expires_at }
+    TrackedSession { local_id: local, person: Some(person.sub.clone()), email: person.email.clone(), idp_session: person.sid.clone(), grant_id: grant.grant_id.clone(), expires_at: grant.expires_at }
 }
 
 fn now_secs() -> f64 {
@@ -2098,9 +2151,18 @@ mod tests {
         demo.config_path = std::env::temp_dir().join(format!("gnap-demo-none-{tag}-{}", std::process::id())).join("gnap.json");
         demo.public_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("demo/public");
         let person = person_named(Some("alice"), serde_json::json!({}));
-        demo.state.lock().unwrap().sessions.insert("s1".into(), record(Some(person), "t"));
-        let cookie = format!("gsid={}", demo.seal(&serde_json::json!({"id": "s1"})));
-        (Arc::new(demo), vec![("cookie".into(), cookie)])
+        let cookie = browser_holding(&demo, "s1", record(Some(person), "t"));
+        (Arc::new(demo), cookie)
+    }
+
+    /// Puts `session` in the store as local session `local`, held by a
+    /// browser of its own; answers that browser's cookie.
+    fn browser_holding(demo: &Demo, local: &str, session: SessionRecord) -> Vec<(String, String)> {
+        let browser = format!("b-{local}");
+        let mut state = demo.state.lock().unwrap();
+        state.sessions.insert(local.to_string(), session);
+        state.browsers.insert(browser.clone(), local.to_string());
+        vec![("cookie".into(), format!("gsid={}", demo.seal(&serde_json::json!({"browser": browser}))))]
     }
 
     fn with(method: &str, path: &str, query: &[(&str, &str)], headers: &[(String, String)]) -> Request {
@@ -2208,8 +2270,7 @@ mod tests {
         for i in 0..n {
             let mut person = person_named(Some(&format!("user{i}")), serde_json::json!({"preferred_username": format!("user{i}")}));
             person.sub = format!("urn:uuid:user-{i}");
-            demo.state.lock().unwrap().sessions.insert(format!("s-{i}"), record(Some(person), &format!("t{i}")));
-            jars.push(vec![("cookie".to_string(), format!("gsid={}", demo.seal(&serde_json::json!({"id": format!("s-{i}")}))))]);
+            jars.push(browser_holding(&demo, &format!("s-{i}"), record(Some(person), &format!("t{i}"))));
         }
         (Arc::new(demo), jars)
     }
@@ -2351,10 +2412,232 @@ mod tests {
         let grant = record(None, "t").grant;
         for (public, secure) in [("https://demo.example", true), ("http://127.0.0.1:1", false)] {
             let (demo, _jars) = many_signed_in(if secure { "https" } else { "http" }, public, 0);
-            let (outgoing, _sid) = demo.place(&grant, None);
+            let (outgoing, _sid) = demo.place("b-https", &grant, None);
             let cookie = outgoing.headers.iter().find(|(k, v)| k == "set-cookie" && v.starts_with("gsid=")).map(|(_, v)| v.clone()).unwrap();
             assert_eq!(cookie.contains("; Secure"), secure, "{public}: {cookie}");
         }
+    }
+
+    // ---- One sign-in per browser, against a GNAP authorization server (#50) ----
+
+    /// What the stub authorization server was sent.
+    #[derive(Default)]
+    struct AsSeen {
+        /// Per grant request, in order: the client's finish nonce.
+        nonces: Vec<String>,
+        /// The grants continued (finished), by id.
+        continued: Vec<String>,
+        /// The grants revoked (`DELETE` on the continuation), by id.
+        revoked: Vec<String>,
+    }
+
+    /// A plain-HTTP GNAP authorization server on loopback: discovery, a grant
+    /// request answered with a redirect interaction, the continuation that
+    /// issues a token naming `user-<n>`, and revocation. Grant `n` is `g-<n>`.
+    fn stub_as() -> (String, Arc<Mutex<AsSeen>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let seen = Arc::new(Mutex::new(AsSeen::default()));
+        let (b, s) = (base.clone(), seen.clone());
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let (b, s) = (b.clone(), s.clone());
+                thread::spawn(move || {
+                    let Ok(req) = read_request(&mut stream) else { return };
+                    let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                    let (status, out) = match (req.method.as_str(), req.path.as_str()) {
+                        ("OPTIONS", "/gnap") => (200, serde_json::json!({"grant_request_endpoint": format!("{b}/gnap"), "key_proofs_supported": ["httpsig"], "interaction_finish_methods_supported": ["redirect"], "interaction_start_modes_supported": ["redirect"]})),
+                        ("POST", "/gnap") => {
+                            let mut seen = s.lock().unwrap();
+                            seen.nonces.push(body["interact"]["finish"]["nonce"].as_str().unwrap_or("").to_string());
+                            let n = seen.nonces.len();
+                            (200, serde_json::json!({"interact": {"redirect": format!("{b}/interact/{n}"), "finish": format!("server-{n}")},
+                                         "continue": {"uri": format!("{b}/continue/g-{n}"), "access_token": {"value": format!("cont-{n}")}}}))
+                        }
+                        ("POST", path) if path.starts_with("/continue/g-") => {
+                            let id = path.trim_start_matches("/continue/").to_string();
+                            let n = id.trim_start_matches("g-").to_string();
+                            s.lock().unwrap().continued.push(id.clone());
+                            (200, serde_json::json!({"access_token": {"value": format!("at-{n}"), "access": ["orders.read"], "expires_in": 600},
+                                         "continue": {"uri": format!("{b}/continue/{id}"), "access_token": {"value": format!("cont-{n}")}},
+                                         "subject": {"sub_ids": [{"format": "iss_sub", "iss": b, "sub": format!("user-{n}")}]}}))
+                        }
+                        ("DELETE", path) if path.starts_with("/continue/g-") => {
+                            s.lock().unwrap().revoked.push(path.trim_start_matches("/continue/").to_string());
+                            (204, Value::Null)
+                        }
+                        _ => (404, serde_json::json!({"error": "not_found"})),
+                    };
+                    let body = if status == 204 { String::new() } else { out.to_string() };
+                    let head = format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(body.as_bytes());
+                });
+            }
+        });
+        (base, seen)
+    }
+
+    /// A demo configured against the stub, with a receiver (not started:
+    /// nothing is sent to a transmitter) whose index the sign-ins go into.
+    fn demo_against(tag: &str, base: &str) -> Arc<Demo> {
+        let dir = std::env::temp_dir().join(format!("gnap-demo-as-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc = serde_json::json!({
+            "grantEndpoint": format!("{base}/gnap"), "application": "demo", "privateKey": key_pem(8),
+            "keyProof": "httpsig", "allowInsecure": true, "signals": false, "access": ["orders.read"],
+            "finishUri": "http://127.0.0.1:1/callback", "finishMethod": "redirect", "interactionStart": ["redirect"],
+        });
+        std::fs::write(dir.join("gnap.json"), doc.to_string()).unwrap();
+        let mut demo = Demo::new("http://127.0.0.1:1".into(), true, "1".into());
+        demo.config_path = dir.join("gnap.json");
+        demo.public_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("demo/public");
+        let demo = Arc::new(demo);
+        let ender = Arc::clone(&demo);
+        let receiver = SignalsReceiver::new(ReceiverOpt::new(format!("{base}/ssf"), Arc::new(move |ids, _event| ender.end_sessions(ids)))).unwrap();
+        demo.state.lock().unwrap().receiver = Some(receiver);
+        demo
+    }
+
+    /// The `name=value` of each cookie a response sets (`Max-Age=0` ones dropped from `jar`).
+    fn keep_cookies(jar: &mut Vec<(String, String)>, out: &Outgoing) {
+        for (k, v) in &out.headers {
+            if k != "set-cookie" {
+                continue;
+            }
+            let pair = v.split(';').next().unwrap_or("").to_string();
+            let name = pair.split('=').next().unwrap_or("").to_string();
+            jar.retain(|(n, _)| *n != name);
+            if !v.contains("Max-Age=0") {
+                jar.push((name, pair));
+            }
+        }
+    }
+
+    fn cookie_header(jar: &[(String, String)]) -> Vec<(String, String)> {
+        let line = jar.iter().map(|(_, pair)| pair.clone()).collect::<Vec<_>>().join("; ");
+        if line.is_empty() { Vec::new() } else { vec![("cookie".into(), line)] }
+    }
+
+    /// `GET /login` with `jar`'s cookies; keeps what it sets. Answers the
+    /// grant number the stub gave this sign-in.
+    fn start_sign_in(demo: &Arc<Demo>, seen: &Arc<Mutex<AsSeen>>, jar: &mut Vec<(String, String)>) -> usize {
+        let out = demo.dispatch(&with("GET", "/login", &[], &cookie_header(jar))).outgoing;
+        assert_eq!(out.status, 302, "{}", String::from_utf8_lossy(&out.body));
+        keep_cookies(jar, &out);
+        seen.lock().unwrap().nonces.len()
+    }
+
+    /// The finish redirect for sign-in `n`, as the browser sends it with `cookies`; runs the
+    /// tracking a served response runs after it is written.
+    fn finish_sign_in(demo: &Arc<Demo>, base: &str, seen: &Arc<Mutex<AsSeen>>, n: usize, cookies: &[(String, String)]) -> Outgoing {
+        let nonce = seen.lock().unwrap().nonces[n - 1].clone();
+        let interact_ref = format!("ref-{n}");
+        let hash = gnap_caep_risc::interaction_hash(&nonce, &format!("server-{n}"), &interact_ref, &format!("{base}/gnap"));
+        let out = demo.dispatch(&with("GET", "/callback", &[("hash", &hash), ("interact_ref", &interact_ref)], &cookie_header(cookies)));
+        if let Some(watch) = &out.watch {
+            demo.watch(watch);
+        }
+        out.outgoing
+    }
+
+    fn tracked_ids(demo: &Demo) -> Vec<String> {
+        let receiver = demo.state.lock().unwrap().receiver.clone().unwrap();
+        let mut ids: Vec<String> = receiver.tracked_sessions().into_iter().map(|one| one.local_id).collect();
+        ids.sort();
+        ids
+    }
+
+    fn subject_here(demo: &Arc<Demo>, jar: &[(String, String)]) -> Option<String> {
+        demo.session(&with("GET", "/", &[], &cookie_header(jar))).and_then(|session| session.person).map(|person| person.sub)
+    }
+
+    /// A new sign-in in a browser that already has one ends the old one: it leaves the store,
+    /// the receiver stops tracking it, and its grant is revoked. The new one is the browser's.
+    #[test]
+    fn a_new_sign_in_ends_untracks_and_revokes_the_browsers_old_one() {
+        let (base, seen) = stub_as();
+        let demo = demo_against("again", &base);
+        let mut jar = Vec::new();
+        let first = start_sign_in(&demo, &seen, &mut jar);
+        let out = finish_sign_in(&demo, &base, &seen, first, &jar);
+        assert_eq!(out.status, 303);
+        keep_cookies(&mut jar, &out);
+        assert_eq!(subject_here(&demo, &jar).as_deref(), Some("user-1"));
+        let old = demo.session_id(&with("GET", "/", &[], &cookie_header(&jar))).unwrap();
+        assert_eq!(tracked_ids(&demo), vec![old.clone()]);
+
+        let second = start_sign_in(&demo, &seen, &mut jar);
+        let out = finish_sign_in(&demo, &base, &seen, second, &jar);
+        assert_eq!(out.status, 303);
+        keep_cookies(&mut jar, &out);
+        assert_eq!(subject_here(&demo, &jar).as_deref(), Some("user-2"), "the browser holds the new sign-in");
+        let new = demo.session_id(&with("GET", "/", &[], &cookie_header(&jar))).unwrap();
+        let state = demo.state.lock().unwrap();
+        assert_eq!(state.sessions.len(), 1, "the old sign-in left the store");
+        assert!(!state.sessions.contains_key(&old));
+        drop(state);
+        assert_eq!(tracked_ids(&demo), vec![new], "the old sign-in is no longer tracked");
+        assert_eq!(seen.lock().unwrap().revoked, vec!["g-1".to_string()], "the old grant was revoked, and only it");
+    }
+
+    /// Two sign-ins started in a brand-new browser finish at once, each callback carrying its
+    /// own sign-in in progress. The browser keeps exactly ONE: both answers name the same
+    /// browser, the store and the receiver hold one sign-in, and the other is ended and its
+    /// grant revoked. Over rounds, released together.
+    #[test]
+    fn concurrency_two_sign_ins_finishing_at_once_in_a_new_browser_keep_exactly_one() {
+        let (base, seen) = stub_as();
+        for round in 0..20 {
+            let demo = demo_against(&format!("twice-{round}"), &base);
+            let mut jar = Vec::new();
+            // The first sign-in's redirect is followed in one tab before the second starts in
+            // another, so each callback carries its own `gpending`.
+            let a = start_sign_in(&demo, &seen, &mut jar);
+            let cookies_a = jar.clone();
+            let b = start_sign_in(&demo, &seen, &mut jar);
+            let cookies_b = jar.clone();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let finishes: Vec<_> = [(a, cookies_a), (b, cookies_b)]
+                .into_iter()
+                .map(|(n, cookies)| {
+                    let (demo, base, seen, barrier) = (demo.clone(), base.clone(), seen.clone(), barrier.clone());
+                    thread::spawn(move || {
+                        barrier.wait();
+                        finish_sign_in(&demo, &base, &seen, n, &cookies)
+                    })
+                })
+                .collect();
+            let outs: Vec<Outgoing> = finishes.into_iter().map(|h| h.join().unwrap()).collect();
+            let gsids: Vec<String> = outs
+                .iter()
+                .map(|out| {
+                    assert_eq!(out.status, 303, "round {round}: both sign-ins finish");
+                    out.headers.iter().find(|(k, v)| k == "set-cookie" && v.starts_with("gsid=")).map(|(_, v)| v.split(';').next().unwrap().to_string()).unwrap()
+                })
+                .collect();
+            assert_eq!(gsids[0], gsids[1], "round {round}: both answers name the same browser, whichever arrives last");
+            let jar = vec![("gsid".to_string(), gsids[0].clone())];
+            let kept = demo.session_id(&with("GET", "/", &[], &cookie_header(&jar))).expect("the browser is signed in");
+            let state = demo.state.lock().unwrap();
+            assert_eq!(state.sessions.keys().cloned().collect::<Vec<_>>(), vec![kept.clone()], "round {round}: one sign-in is kept");
+            let kept_grant = state.sessions[&kept].grant.grant_id.clone().unwrap();
+            drop(state);
+            assert_eq!(tracked_ids(&demo), vec![kept], "round {round}: only the kept sign-in is tracked");
+            let other = if kept_grant == format!("g-{a}") { format!("g-{b}") } else { format!("g-{a}") };
+            let revoked = seen.lock().unwrap().revoked.clone();
+            assert!(revoked.contains(&other) && !revoked.contains(&kept_grant), "round {round}: the other grant ({other}) was revoked, the kept one ({kept_grant}) was not: {revoked:?}");
+        }
+    }
+
+    /// A revoked grant's `session-revoked` names `gnap-grant:<id>`: the receiver matches it to
+    /// the sign-ins holding that grant, so the demo tracks each sign-in with its grant's id.
+    #[test]
+    fn a_sign_in_is_tracked_with_its_grants_id() {
+        let person = person_named(Some("alice"), serde_json::json!({}));
+        let grant = record(Some(person.clone()), "t").grant;
+        assert_eq!(tracked(Some("s-0"), &grant, &person).grant_id.as_deref(), Some("g1"));
     }
 
     /// The demo's two PEP-protected pages through `dispatch`, with a `local`
@@ -2424,8 +2707,7 @@ mod tests {
             person.acr = acr.then(|| "urn:example:loa:2".to_string());
             let mut session = record(Some(person.clone()), "t");
             session.grant.subject = Some(person);
-            demo.state.lock().unwrap().sessions.insert(format!("s-{uid}"), session);
-            vec![("cookie".into(), format!("gsid={}", demo.seal(&serde_json::json!({"id": format!("s-{uid}")}))))]
+            browser_holding(demo, &format!("s-{uid}"), session)
         }
 
         fn page(demo: &Arc<Demo>, method: &str, path: &str, cookie: &[(String, String)]) -> (u16, String) {
@@ -2502,7 +2784,7 @@ mod tests {
         #[test]
         fn signed_out_both_protected_pages_are_401() {
             let (demo, _realm) = pep_demo("signed-out");
-            let stale = vec![("cookie".to_string(), format!("gsid={}", demo.seal(&serde_json::json!({"id": "ended"}))))];
+            let stale = vec![("cookie".to_string(), format!("gsid={}", demo.seal(&serde_json::json!({"browser": "ended"}))))];
             for cookie in [Vec::new(), stale] {
                 for (method, path) in [("GET", "/attribute-protected"), ("GET", "/orders/42"), ("POST", "/orders/42")] {
                     let (status, html) = page(&demo, method, path, &cookie);

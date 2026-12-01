@@ -143,13 +143,13 @@ fn the_applications_policy_is_rewritten_only_while_it_is_the_scripts_own() {
     let body = r#"
 import pathlib
 def page(policy_id, enforced=True):
-    return {"status": 200, "body": {"page": {"fga": {"enforced": enforced, "policy": {"name": "gnap-caep-risc-demo-policy", "policyId": policy_id}}, "attributes": {}}}}
+    return {"status": 200, "body": {"page": {"fga": {"enforced": enforced, "policy": {"name": "gnap-caep-risc-rust-demo-policy", "policyId": policy_id}}, "attributes": {}}}}
 config = pathlib.Path(DIR) / "gnap.json"
-config.write_text(json.dumps({"grantEndpoint": "https://sts.example/gnap", "application": "gnap-caep-risc-demo"}))
+config.write_text(json.dumps({"grantEndpoint": "https://sts.example/gnap", "application": "gnap-caep-risc-rust-demo"}))
 out = {}
 for case, answer in [("own", page("urn:example:gnapdemo-orders")), ("other", page("urn:example:theirs")), ("none", page("", False))]:
     api = Recorder({"/applications": answer, "/users": {"status": 200, "body": {"known": True}}})
-    mod.setup_pep(api, {"application": "gnap-caep-risc-demo"}, str(config), "pep-gnap-demo", "local")
+    mod.setup_pep(api, {"application": "gnap-caep-risc-rust-demo"}, str(config), "pep-gnap-demo", "local")
     out[case] = [c for c in api.calls if c["path"] in ("/xacml/import-alfa", "/applications/fga-enable", "/applications/fga-create-policy")]
 print(json.dumps(out))
 "#;

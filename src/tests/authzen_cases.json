@@ -108,7 +108,7 @@
  },
  "peps": {
   "main": {
-   "application": "gnap-caep-risc-demo",
+   "application": "gnap-caep-risc-rust-demo",
    "about": "the GNAP client's own application, decided by the realm root",
    "policies": [
     {
@@ -160,7 +160,7 @@
       "            rule bulkUpTo100 { permit target clause act == \"bulk\" target clause quantity <= 100 }",
       "            rule cancelOnRequest { permit target clause act == \"cancel\" target clause reason == \"customer-request\" }",
       "            rule checkoutOnTrustedWeb { permit target clause act == \"checkout\" target clause channel == \"web\" target clause deviceTrusted == true }",
-      "            rule auditOwnTenant { permit target clause act == \"audit\" target clause tenant == \"acme\" target clause app == \"gnap-caep-risc-demo\" }",
+      "            rule auditOwnTenant { permit target clause act == \"audit\" target clause tenant == \"acme\" target clause app == \"gnap-caep-risc-rust-demo\" }",
       "            rule taxInNz { permit target clause act == \"tax-view\" target clause country == \"NZ\" }",
       "            rule approveWithStepUp {",
       "                permit",
@@ -563,7 +563,7 @@
       "        <AnyOf>",
       "          <AllOf>",
       "            <Match MatchId=\"urn:oasis:names:tc:xacml:1.0:function:string-equal\">",
-      "              <AttributeValue DataType=\"http://www.w3.org/2001/XMLSchema#string\">gnap-caep-risc-demo</AttributeValue>",
+      "              <AttributeValue DataType=\"http://www.w3.org/2001/XMLSchema#string\">gnap-caep-risc-rust-demo</AttributeValue>",
       "              <AttributeDesignator Category=\"urn:oasis:names:tc:xacml:3.0:attribute-category:environment\" AttributeId=\"urn:sts:xacml:authzen:application\" DataType=\"http://www.w3.org/2001/XMLSchema#string\" MustBePresent=\"false\"/>",
       "            </Match>",
       "          </AllOf>",
@@ -891,7 +891,7 @@
    "claims": {
     "iss": "https://sts.example",
     "sub": "8f1c-alice-pairwise",
-    "aud": "gnap-caep-risc-demo",
+    "aud": "gnap-caep-risc-rust-demo",
     "iat": 1790000000,
     "exp": 1790003600,
     "acr": "urn:gnap-demo:loa:2",
@@ -912,7 +912,7 @@
    "claims": {
     "iss": "https://sts.example",
     "sub": "41d0-bob-pairwise",
-    "aud": "gnap-caep-risc-demo",
+    "aud": "gnap-caep-risc-rust-demo",
     "acr": "urn:gnap-demo:loa:1",
     "amr": [
      "pwd"

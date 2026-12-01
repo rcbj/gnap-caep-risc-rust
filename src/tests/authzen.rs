@@ -200,7 +200,7 @@ fn local_client(table: &Value, group: &Value, realm: &Realm) -> Client {
     section["assertionKey"] = json!(file);
     let doc = json!({
         "grantEndpoint": format!("{}/gnap", realm.realm()),
-        "application": "gnap-caep-risc-demo",
+        "application": "gnap-caep-risc-rust-demo",
         "privateKey": ec_pem(),
         "keyProof": "httpsig",
         "allowInsecure": true,

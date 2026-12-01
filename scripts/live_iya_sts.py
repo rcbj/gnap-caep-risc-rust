@@ -94,7 +94,7 @@ PROFILE = {
         "sh", "-c",
         "mkdir -p /work/generated && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes"
         " -keyout /work/generated/client.key -out /work/generated/client.crt -days 1095"
-        " -subj /CN=gnap-caep-risc-demo -addext basicConstraints=critical,CA:FALSE"
+        " -subj /CN=gnap-caep-risc-rust-demo -addext basicConstraints=critical,CA:FALSE"
         " -addext keyUsage=critical,digitalSignature 2>/dev/null",
     ],
     "config_file": "demo/gnap.json",

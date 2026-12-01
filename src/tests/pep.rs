@@ -146,7 +146,7 @@ fn config(pdp: &Pdp, extra: Value, pep: Value, pep_key: Option<&str>) -> Result<
     }
     let mut doc = json!({
         "grantEndpoint": format!("{}/gnap", pdp.realm()),
-        "application": "gnap-caep-risc-demo",
+        "application": "gnap-caep-risc-rust-demo",
         "privateKey": ec_pem(),
         "keyProof": "httpsig",
         "allowInsecure": true,
@@ -215,7 +215,7 @@ fn a_pep_section_builds_a_started_pep_with_the_librarys_defaults() {
     let resolved = config(pdp, json!({}), json!({}), None).unwrap();
     let pep = resolved.pep.clone().expect("a PEP");
     assert_eq!(pep.config().pdp_url, pdp.realm(), "pdpUrl defaults to the grant endpoint's realm");
-    assert_eq!(pep.config().application, "gnap-caep-risc-demo", "application defaults to the registered GNAP client");
+    assert_eq!(pep.config().application, "gnap-caep-risc-rust-demo", "application defaults to the registered GNAP client");
     assert!(!pep.config().signals, "no transmitter, so no signal stream");
     assert!(Path::new(&pep.config().assertion_key).is_absolute(), "assertionKey is read relative to the configuration");
     assert!(!pep.status().running, "resolving sends nothing");
@@ -226,7 +226,7 @@ fn a_pep_section_builds_a_started_pep_with_the_librarys_defaults() {
     let register = pdp.bodies("/xacml/pep/register");
     assert!(!register.is_empty(), "registered at create");
     assert_eq!(register[0]["kind"], "embedded");
-    assert_eq!(register[0]["application"], "gnap-caep-risc-demo");
+    assert_eq!(register[0]["application"], "gnap-caep-risc-rust-demo");
 
     let ca = rcgen::generate_simple_self_signed(vec!["sts.example".to_string()]).unwrap().cert.pem();
     let with = config(pdp, json!({"ssf": {"transmitter": "https://sts.example"}, "tlsCa": ca}), json!({}), None).unwrap();
@@ -254,7 +254,7 @@ fn from_file_keeps_the_pep_section() {
     let (dir, file) = key_file(&ec_pem());
     let doc = json!({
         "grantEndpoint": format!("{}/gnap", pdp.realm()),
-        "application": "gnap-caep-risc-demo",
+        "application": "gnap-caep-risc-rust-demo",
         "privateKey": ec_pem(),
         "keyProof": "httpsig",
         "allowInsecure": true,
@@ -359,7 +359,7 @@ fn decide_asks_the_service_with_the_declared_claims_only() {
     assert_eq!(bodies[0]["subject"], json!({"type": "user", "id": "alice", "properties": {"acr": "urn:example:mfa"}}), "only the catalogue's claims");
     assert_eq!(bodies[0]["action"]["name"], "read");
     assert_eq!(bodies[0]["resource"], json!({"type": "order", "id": "42"}));
-    assert_eq!(bodies[0]["context"]["application"], "gnap-caep-risc-demo");
+    assert_eq!(bodies[0]["context"]["application"], "gnap-caep-risc-rust-demo");
 
     let none = Client::create(resolve(&json!({"grantEndpoint": "https://sts.example/gnap", "application": "a", "privateKey": ec_pem(), "keyProof": "httpsig"}), Path::new(".")).unwrap()).unwrap();
     assert!(matches!(none.decide(&person(), &Access::new("read", "order", "42")), Decision::Unavailable { .. }), "no section never permits");
@@ -417,7 +417,7 @@ fn the_receiver_asks_for_the_policy_event_and_hands_it_to_the_pep() {
     receiver.stop();
     let created = tx.lock().unwrap().streams[0]["events_requested"].clone();
     assert!(created.as_array().unwrap().iter().any(|e| e == POLICIES_CHANGED_EVENT), "the stream was created asking for it");
-    let sub = json!({"format": "opaque", "id": "gnap-caep-risc-demo"});
+    let sub = json!({"format": "opaque", "id": "gnap-caep-risc-rust-demo"});
     // A SET signed by another key is refused and never reaches the PEP.
     deliver(&tx, POLICIES_CHANGED_EVENT, sub.clone(), json!({"pep": "pep-demo", "changed": ["policies"]}), other_key(), None, None);
     receiver.poll_once().unwrap();
@@ -535,7 +535,7 @@ fn a_receiver_adding_subjects_names_the_application_its_pep_hears_about() {
     let receiver = receiver_on(&transmitter, local.pep().cloned(), true);
     receiver.track(crate::TrackedSession { local_id: "g1".into(), person: Some("alice".into()), email: None, idp_session: None, grant_id: None, expires_at: None });
     receiver.start().unwrap();
-    let application = json!({"format": "opaque", "id": "gnap-caep-risc-demo"});
+    let application = json!({"format": "opaque", "id": "gnap-caep-risc-rust-demo"});
     let calls = tx.lock().unwrap().subject_calls.clone();
     assert_eq!(calls[0], ("add".to_string(), json!({"stream_id": "s1", "subject": application, "verified": true})), "the application first: {calls:?}");
     assert_eq!(calls.len(), 2, "then the person tracked before start: {calls:?}");
@@ -633,7 +633,7 @@ fn a_section_without_a_mode_is_local() {
     let (dir, file) = key_file(&ec_pem());
     let doc = json!({
         "grantEndpoint": format!("{}/gnap", pdp.realm()),
-        "application": "gnap-caep-risc-demo",
+        "application": "gnap-caep-risc-rust-demo",
         "privateKey": ec_pem(),
         "keyProof": "httpsig",
         "allowInsecure": true,

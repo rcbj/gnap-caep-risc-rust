@@ -264,7 +264,7 @@ Against iya-sts `feature/2028` with iya-pep `c0d61ca`, all 58 cases agree: `cent
 
 Built with `local` (the Dockerfile does), the demo protects `GET /orders/<id>` with the PEP when `demo/gnap.json` has a `pep` section: 401 without a sign-in, 200 on a Permit, and 403 on a Deny and on `Unavailable` (any PEP failure is a 403: the page says the PEP could not decide). `GET /attribute-protected` is decided the same way on a directory attribute rather than a claim: the demo application's policy permits `read` on `attribute-protected` when the person's `attr1` is `abc123`, which the PEP asks iya-sts's PIP for (`POST /xacml/pip`). `GET /live-status` carries the PEP's `status()` under `pep`.
 
-Its signed-in page has a **Policy enforcement** tab (`/?tab=pep`) showing what the PEP reports, refreshed every two seconds (`pep.js` redraws it from `GET /pep-status.html` and keeps a pane you closed closed):
+Its signed-in page has three tabs, **Identity**, **CAEP & RISC events** (**Ask for a verification event**), and **Policy enforcement** (`/?tab=pep`). The policy tab shows what the PEP reports, refreshed every two seconds (`pep.js` redraws it from `GET /pep-status.html` and keeps a pane you closed closed):
 
 - **Decisions:** how many, allowed, denied, unavailable, stopped by an obligation, and the mean and slowest time per decision (plus the Permit cache in `central` mode).
 - **Cached policy:** policies held, when the cached policy last changed, the last and the next scheduled pull, pulls (changed, failed), policy-change events, the catalogue claims sent, and the policy set's and catalogue's versions.

@@ -2653,7 +2653,7 @@ mod tests {
         use gnap_caep_risc::pep::{Access, Decision};
 
         const POLICY: &str = include_str!("../tests/demo_orders_policy.xml");
-        const APPLICATION: &str = "gnap-caep-risc-demo";
+        const APPLICATION: &str = "gnap-caep-risc-rust-demo";
         const ATTR1: &str = "urn:sts:xacml:attribute:attr1";
 
         /// The demo reading a configuration whose `pep` section is `local`,
@@ -2666,7 +2666,7 @@ mod tests {
                 "no-acr-user": {ATTR1: "abc123"},
             });
             let rows = serde_json::json!([{"object": "subject", "property": "acr", "attributeId": "urn:example:acr"}]);
-            let realm = stub_realm::start("demo", vec![policy_entry("gnap-caep-risc-demo-fga", POLICY, true)], rows, Value::Bool(true), vec![Value::from(APPLICATION)], directory);
+            let realm = stub_realm::start("demo", vec![policy_entry("gnap-caep-risc-rust-demo-fga", POLICY, true)], rows, Value::Bool(true), vec![Value::from(APPLICATION)], directory);
             let dir = std::env::temp_dir().join(format!("gnap-demo-protected-{tag}-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("pep-key.pem"), key_pem(8)).unwrap();

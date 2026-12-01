@@ -166,7 +166,7 @@ fn scratch(name: &str) -> PathBuf {
 fn save_with_script(dir: &Path, port: u16) -> (String, String) {
     std::fs::write(dir.join("gnap.json"), format!(r#"{{
         "grantEndpoint": "https://127.0.0.1:{port}/gnap",
-        "application": "gnap-caep-risc-demo",
+        "application": "gnap-caep-risc-rust-demo",
         "tlsCa": "generated/idp-ca.pem"
     }}"#)).unwrap();
     let script = format!("{}/scripts/trust_chain.py", env!("CARGO_MANIFEST_DIR"));
@@ -181,7 +181,7 @@ fn save_with_script(dir: &Path, port: u16) -> (String, String) {
 #[test]
 fn install_script_saves_the_chain_where_tls_ca_names_it() {
     let dir = scratch("files-of");
-    std::fs::write(dir.join("gnap.json"), r#"{"grantEndpoint": "https://localhost:8081/gnap", "application": "gnap-caep-risc-demo", "tlsCa": "generated/idp-ca.pem"}"#).unwrap();
+    std::fs::write(dir.join("gnap.json"), r#"{"grantEndpoint": "https://localhost:8081/gnap", "application": "gnap-caep-risc-rust-demo", "tlsCa": "generated/idp-ca.pem"}"#).unwrap();
     let script = r#"import importlib.util, sys
 from pathlib import Path
 spec = importlib.util.spec_from_file_location("configure_iya_sts", sys.argv[1])

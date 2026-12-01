@@ -474,7 +474,7 @@ fn client(stub: &Stub, proof: &str) -> Client {
     let body = json!({
         "grantEndpoint": format!("{}/gnap", stub.base),
         "idTokenIssuer": stub.base,
-        "application": "gnap-caep-risc-demo",
+        "application": "gnap-caep-risc-rust-demo",
         "display": {"name": "GNAP CAEP RISC demo", "uri": "http://127.0.0.1:3000/"},
         "access": ["ssf.read", "ssf.manage"],
         "subIdFormats": ["iss_sub", "account", "opaque"],
@@ -621,7 +621,7 @@ fn refuses_bearer_bad_audience_and_a_subject_that_does_not_match() {
     let digest2 = finish_hash(next_request["interact"]["finish"]["nonce"].as_str().unwrap(), "ref-a", &format!("{}/gnap", stub.base));
     let err = audience.finish_redirect(format!("hash={digest2}&interact_ref=ref-a"), &[next_result.pending.as_ref().unwrap().id.as_str()]).must_err();
     assert!(err.to_string().contains("id_token is for"));
-    stub.behavior.lock().unwrap().aud = "gnap-caep-risc-demo".into();
+    stub.behavior.lock().unwrap().aud = "gnap-caep-risc-rust-demo".into();
     stub.behavior.lock().unwrap().iss_sub = Some("other-user".into());
     stub.behavior.lock().unwrap().sub = "user-1".into();
     let (third_result, third) = started(&gnap, &stub);
@@ -635,7 +635,7 @@ fn accepts_the_application_identifier_as_the_id_token_audience() {
     let stub = start_server();
     {
         let mut behavior = stub.behavior.lock().unwrap();
-        behavior.aud = "gnap-caep-risc-demo".into();
+        behavior.aud = "gnap-caep-risc-rust-demo".into();
         behavior.sub = "user-2".into();
     }
     let gnap = client(&stub, "httpsig");

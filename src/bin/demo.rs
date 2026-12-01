@@ -434,7 +434,7 @@ impl Demo {
             let body = format!(
                 "<h1>Signed in as {}</h1><nav class=\"page-tabs\" role=\"tablist\" aria-label=\"Sections\">{}{}{}</nav><p id=\"signal-banner\" class=\"problem\" hidden></p><p id=\"signal-toast\" class=\"notice\" hidden></p><div role=\"tabpanel\" id=\"panel\" data-base=\"\" data-tab=\"{tab}\" data-last-id=\"{last_id}\">{content}</div><script src=\"/app.js\" defer></script><script src=\"/panes.js\" defer></script>",
                 escape(&record_name(&session)),
-                tab_link("session", "/", "Session"),
+                tab_link("session", "/", "Identity"),
                 tab_link("events", "/?tab=events", &format!("CAEP &amp; RISC events <span class=\"count\" id=\"signal-count\">{count}</span>")),
                 tab_link("pep", "/?tab=pep", "Policy enforcement"),
             );
@@ -2199,6 +2199,7 @@ mod tests {
         let page = demo.dispatch(&with("GET", "/", &[("tab", "events")], &cookie)).outgoing;
         let html = String::from_utf8(page.body).unwrap();
         assert!(html.contains("<h1>Signed in as alice</h1>"));
+        assert!(html.contains("role=\"tab\" href=\"/\" aria-selected=\"false\">Identity</a>"), "the first tab's accessible name is Identity: {html}");
         assert!(html.contains("href=\"/\"") && html.contains("href=\"/?tab=events\" aria-selected=\"true\"") && html.contains("href=\"/?tab=pep\""));
         assert!(html.contains("id=\"events-log\"") && html.contains("/app.js") && html.contains("/panes.js"));
         assert_eq!(html.matches("action=\"/logout\"").count(), 1, "sign out is in the menu and nowhere else");
@@ -2793,6 +2794,243 @@ mod tests {
                     assert!(!html.contains("acct-menu"));
                 }
             }
+        }
+
+        /// A transmitter whose `POST /ssf/verify` queues one verification SET.
+        /// Accepts any `Authorization` that starts with `GNAP`.
+        fn verification_transmitter() -> String {
+            use base64::Engine;
+            use rsa::pkcs1v15::SigningKey;
+            use rsa::traits::PublicKeyParts;
+            use rsa::RsaPrivateKey;
+            use signature::{SignatureEncoding, Signer};
+            use std::sync::Arc;
+
+            fn b64url(data: &[u8]) -> String {
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data)
+            }
+            let key = RsaPrivateKey::new(&mut rand::rng(), 2048).unwrap();
+            let jwk = serde_json::json!({
+                "kty": "RSA",
+                "n": b64url(&key.n().to_be_bytes_trimmed_vartime()),
+                "e": b64url(&key.e().to_be_bytes_trimmed_vartime()),
+                "kid": "k1", "alg": "RS256", "use": "sig",
+            });
+            let state = Arc::new(std::sync::Mutex::new((key, jwk, Vec::<(String, String)>::new(), 0u64)));
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+            let origin = base.clone();
+            thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut tcp) = stream else { continue };
+                    let (state, base) = (state.clone(), origin.clone());
+                    thread::spawn(move || {
+                        let Ok((method, path, headers, body)) = stub_realm::read_http(&mut tcp) else { return };
+                        let open = path == "/.well-known/ssf-configuration" || path == "/jwks";
+                        let auth = headers.get("authorization").map(String::as_str).unwrap_or("");
+                        let (status, payload) = if !open && !auth.starts_with("GNAP ") {
+                            (401, serde_json::json!({"error": "invalid_token"}).to_string())
+                        } else if path == "/.well-known/ssf-configuration" {
+                            (200, serde_json::json!({
+                                "issuer": base,
+                                "jwks_uri": format!("{base}/jwks"),
+                                "configuration_endpoint": format!("{base}/ssf/stream"),
+                                "verification_endpoint": format!("{base}/ssf/verify"),
+                                "delivery_methods_supported": ["urn:ietf:rfc:8936"],
+                            }).to_string())
+                        } else if path == "/jwks" {
+                            let jwk = state.lock().unwrap().1.clone();
+                            (200, serde_json::json!({"keys": [jwk]}).to_string())
+                        } else if path == "/ssf/stream" && method == "GET" {
+                            (200, "[]".into())
+                        } else if path == "/ssf/stream" && method == "POST" {
+                            let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                            (201, serde_json::json!({
+                                "stream_id": "s1",
+                                "iss": base,
+                                "aud": "my-app",
+                                "delivery": {"method": parsed["delivery"]["method"], "endpoint_url": format!("{base}/ssf/poll/s1")},
+                                "events_requested": parsed.get("events_requested").cloned().unwrap_or(serde_json::json!([])),
+                                "events_delivered": parsed.get("events_requested").cloned().unwrap_or(serde_json::json!([])),
+                            }).to_string())
+                        } else if path == "/ssf/verify" && method == "POST" {
+                            let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                            let state_claim = parsed.get("state").cloned().unwrap_or(Value::Null);
+                            let mut tx = state.lock().unwrap();
+                            tx.3 += 1;
+                            let jti = format!("verify-{}", tx.3);
+                            let header = r#"{"alg":"RS256","kid":"k1","typ":"secevent+jwt"}"#;
+                            let payload = serde_json::json!({
+                                "iss": base,
+                                "aud": "my-app",
+                                "jti": jti,
+                                "iat": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+                                "events": {"https://schemas.openid.net/secevent/ssf/event-type/verification": {"state": state_claim}},
+                            });
+                            let h = b64url(header.as_bytes());
+                            let p = b64url(payload.to_string().as_bytes());
+                            let sig = SigningKey::<sha2::Sha256>::new(tx.0.clone()).sign(format!("{h}.{p}").as_bytes()).to_vec();
+                            let token = format!("{h}.{p}.{}", b64url(&sig));
+                            tx.2.push((jti, token));
+                            drop(tx);
+                            let _ = tcp.write_all(b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                            return;
+                        } else if path.starts_with("/ssf/poll/") {
+                            let parsed: Value = serde_json::from_str(if body.is_empty() { "{}" } else { &body }).unwrap_or(serde_json::json!({}));
+                            let mut tx = state.lock().unwrap();
+                            if let Some(ack) = parsed.get("ack").and_then(|v| v.as_array()) {
+                                for jti in ack {
+                                    if let Some(jti) = jti.as_str() {
+                                        tx.2.retain(|(id, _)| id != jti);
+                                    }
+                                }
+                            }
+                            let mut sets = serde_json::Map::new();
+                            for (jti, token) in &tx.2 {
+                                sets.insert(jti.clone(), Value::String(token.clone()));
+                            }
+                            (200, serde_json::json!({"sets": sets, "moreAvailable": false}).to_string())
+                        } else {
+                            (404, serde_json::json!({"error": "not_found"}).to_string())
+                        };
+                        let head = format!("HTTP/1.1 {status} OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", payload.len());
+                        let _ = tcp.write_all(head.as_bytes());
+                        let _ = tcp.write_all(payload.as_bytes());
+                    });
+                }
+            });
+            base
+        }
+
+        fn flow_demo(tag: &str, transmitter: &str) -> Arc<Demo> {
+            let directory = serde_json::json!({
+                "gnap-demo-user": {ATTR1: "abc123"},
+                "gnap-demo-denied": {ATTR1: "not-abc123"},
+            });
+            let rows = serde_json::json!([{"object": "subject", "property": "acr", "attributeId": "urn:example:acr"}]);
+            let realm = stub_realm::start("demo", vec![policy_entry("gnap-caep-risc-rust-demo-fga", POLICY, true)], rows, Value::Bool(true), vec![Value::from(APPLICATION)], directory);
+            *realm.strict.lock().unwrap() = true;
+            let dir = std::env::temp_dir().join(format!("gnap-demo-flow-{tag}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("pep-key.pem"), key_pem(8)).unwrap();
+            let doc = serde_json::json!({
+                "grantEndpoint": format!("{}/gnap", realm.realm()), "application": APPLICATION, "privateKey": key_pem(7),
+                "keyProof": "httpsig", "allowInsecure": true, "access": ["orders.read"],
+                "ssf": {"transmitter": transmitter, "pollIntervalMs": 50, "addSubjects": false},
+                "pep": {"name": "pep-gnap-demo", "mode": "local", "assertionKey": "pep-key.pem", "signals": false,
+                        "pollIntervalMs": 2000, "heartbeatIntervalMs": 60000}
+            });
+            std::fs::write(dir.join("gnap.json"), doc.to_string()).unwrap();
+            let mut demo = Demo::new("http://127.0.0.1:1".into(), true, "1".into());
+            demo.config_path = dir.join("gnap.json");
+            demo.public_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("demo/public");
+            let demo = Arc::new(demo);
+            let client = demo.ensure_client().expect("the demo's client, with its PEP");
+            let pep = client.pep().expect("a pep section");
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let s = pep.status();
+                if s.registered && s.holds_policy {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "the PEP did not get ready: {}", s.last_error);
+                thread::sleep(Duration::from_millis(100));
+            }
+            assert!(demo.receiver().is_some(), "the receiver is polling: {}", demo.state.lock().unwrap().receiver_state);
+            demo
+        }
+
+        fn show(demo: &Arc<Demo>, method: &str, path: &str, query: &[(&str, &str)], cookie: &[(String, String)]) -> (u16, String, Vec<(String, String)>) {
+            let out = demo.dispatch(&with(method, path, query, cookie)).outgoing;
+            (out.status, String::from_utf8(out.body).unwrap(), out.headers)
+        }
+
+        fn counts_of(body: &str) -> (i64, i64, i64) {
+            let cell = |label: &str| {
+                let needle = format!("<th>{label}</th><td>");
+                let at = body.find(&needle).unwrap_or_else(|| panic!("missing {needle} in {body}"));
+                let rest = &body[at + needle.len()..];
+                let end = rest.find("</td>").unwrap_or_else(|| panic!("missing </td> after {label}"));
+                rest[..end].trim().parse().unwrap_or_else(|_| panic!("not a count: {}", &rest[..end]))
+            };
+            (cell("Decisions"), cell("Allowed"), cell("Denied"))
+        }
+
+        fn assert_counts(demo: &Arc<Demo>, cookie: &[(String, String)], decisions: i64, allowed: i64, denied: i64) {
+            let (status, html, _) = show(demo, "GET", "/", &[("tab", "pep")], cookie);
+            assert_eq!(status, 200, "{html}");
+            assert_eq!(counts_of(&html), (decisions, allowed, denied), "policy tab Decisions/Allowed/Denied: {html}");
+            let (status, body, _) = show(demo, "GET", "/pep-status", &[], cookie);
+            assert_eq!(status, 200, "{body}");
+            let status: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let d = &status["decisions"];
+            assert_eq!(
+                (d["total"].as_i64(), d["allowed"].as_i64(), d["denied"].as_i64()),
+                (Some(decisions), Some(allowed), Some(denied)),
+                "pep-status decisions.total/allowed/denied (denied is the refused count): {status}"
+            );
+        }
+
+        /// The browser walk: signed out, the allowed user (tabs, one verification
+        /// log row, then 3/2/1), then the denied user (attribute refused, order
+        /// read still permitted, 6/3/3).
+        #[test]
+        fn demo_flow_matches_the_policy() {
+            let transmitter = verification_transmitter();
+            let demo = flow_demo("flow", &transmitter);
+
+            for path in ["/attribute-protected", "/orders/42"] {
+                let (status, html, _) = show(&demo, "GET", path, &[], &[]);
+                assert_eq!(status, 401, "{path}: {html}");
+                assert!(html.contains("<h1>Sign in first</h1>"), "{path}: {html}");
+            }
+
+            let allowed = sign_in(&demo, "gnap-demo-user", true);
+            let (status, home, _) = show(&demo, "GET", "/", &[], &allowed);
+            assert_eq!(status, 200, "{home}");
+            for part in ["role=\"tablist\"", ">Identity<", "CAEP &amp; RISC events", ">Policy enforcement<"] {
+                assert!(home.contains(part), "missing {part} in {home}");
+            }
+            let (status, events, _) = show(&demo, "GET", "/", &[("tab", "events")], &allowed);
+            assert_eq!(status, 200, "{events}");
+            assert!(events.contains("Ask for a verification event"), "{events}");
+            assert!(!events.contains("class=\"log-item\""), "a log row before verify: {events}");
+            assert_counts(&demo, &allowed, 0, 0, 0);
+
+            let (status, _body, headers) = show(&demo, "POST", "/signals/verify", &[], &allowed);
+            assert_eq!(status, 303, "{headers:?}");
+            let location = headers.iter().find(|(k, _)| k == "location").map(|(_, v)| v.clone()).unwrap_or_default();
+            assert!(location.contains("verify=sent"), "{location}");
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            let mut reported = show(&demo, "GET", "/", &[("tab", "events")], &allowed);
+            while std::time::Instant::now() < deadline && reported.1.matches("class=\"log-item\"").count() != 1 {
+                thread::sleep(Duration::from_millis(50));
+                reported = show(&demo, "GET", "/", &[("tab", "events")], &allowed);
+            }
+            assert_eq!(reported.0, 200, "{}", reported.1);
+            assert_eq!(reported.1.matches("class=\"log-item\"").count(), 1, "one verification log row (class log-item): {}", reported.1);
+            assert!(reported.1.contains("<strong>verification</strong>"), "the row names the verification event: {}", reported.1);
+
+            let (status, html, _) = show(&demo, "GET", "/attribute-protected", &[], &allowed);
+            assert_eq!(status, 200, "{html}");
+            assert!(html.contains("abc123"), "{html}");
+            let (status, html, _) = show(&demo, "GET", "/orders/42", &[], &allowed);
+            assert_eq!(status, 200, "{html}");
+            assert!(html.contains("Order 42") && html.contains("The PEP permitted <code>read</code>"), "{html}");
+            let (status, html, _) = show(&demo, "POST", "/orders/42", &[], &allowed);
+            assert_eq!(status, 403, "{html}");
+            assert!(html.contains("<h1>Not allowed</h1>"), "{html}");
+            assert_counts(&demo, &allowed, 3, 2, 1);
+
+            let denied = sign_in(&demo, "gnap-demo-denied", true);
+            let (status, home, _) = show(&demo, "GET", "/", &[], &denied);
+            assert_eq!(status, 200, "{home}");
+            assert!(home.contains(">Policy enforcement<"), "{home}");
+            assert_counts(&demo, &denied, 3, 2, 1);
+            assert_eq!(show(&demo, "GET", "/attribute-protected", &[], &denied).0, 403);
+            assert_eq!(show(&demo, "GET", "/orders/42", &[], &denied).0, 200);
+            assert_eq!(show(&demo, "POST", "/orders/42", &[], &denied).0, 403);
+            assert_counts(&demo, &denied, 6, 3, 3);
         }
     }
 }

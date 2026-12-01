@@ -81,6 +81,10 @@ pub struct Realm {
     pub directory: Value,
     /// `METHOD /path` of every request, the realm prefix removed.
     pub seen: Mutex<Vec<String>>,
+    /// PDP calls other than the token need `Authorization: DPoP` and a DPoP
+    /// header. Policies and the catalogue send an ETag. The PIP returns attr1
+    /// abc123 only when the body contains `>gnap-demo-user<`.
+    pub strict: Mutex<bool>,
 }
 
 impl Realm {
@@ -121,38 +125,85 @@ pub fn start(name: &str, policies: Vec<Value>, rows: Value, obligations_profile:
                           "settings": {"obligationsProfile": obligations_profile}, "fgaApplications": fga}),
         directory,
         seen: Mutex::new(Vec::new()),
+        strict: Mutex::new(false),
     }));
     thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut tcp) = stream else { continue };
             tcp.set_read_timeout(Some(Duration::from_secs(5))).ok();
             thread::spawn(move || {
-                let Ok((method, path, _headers, body)) = read_http(&mut tcp) else { return };
-                let (status, kind, text) = serve(realm, &method, &path, &body);
-                let _ = tcp.write_all(format!("HTTP/1.1 {status} OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}", text.len()).as_bytes());
+                let Ok((method, path, headers, body)) = read_http(&mut tcp) else { return };
+                let (status, kind, text, extra) = serve(realm, &method, &path, &headers, &body);
+                let reason = match status {
+                    201 => "Created",
+                    204 => "No Content",
+                    304 => "Not Modified",
+                    401 => "Unauthorized",
+                    404 => "Not Found",
+                    _ => "OK",
+                };
+                let _ = tcp.write_all(format!("HTTP/1.1 {status} {reason}\r\ncontent-type: {kind}\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n{text}", text.len()).as_bytes());
             });
         }
     });
     realm
 }
 
-fn serve(realm: &Realm, method: &str, path: &str, body: &str) -> (u16, &'static str, String) {
+fn serve(realm: &Realm, method: &str, path: &str, headers: &HashMap<String, String>, body: &str) -> (u16, &'static str, String, String) {
     let prefix = format!("/realm/{}", realm.name);
     let path = path.strip_prefix(&prefix).unwrap_or(path);
     realm.seen.lock().unwrap().push(format!("{method} {path}"));
-    let json = |status: u16, value: Value| (status, "application/json", value.to_string());
+    let strict = *realm.strict.lock().unwrap();
+    let json = |status: u16, value: Value| (status, "application/json", value.to_string(), String::new());
+    let dpop = headers.get("authorization").is_some_and(|v| v.starts_with("DPoP ")) && headers.get("dpop").is_some_and(|v| !v.is_empty());
+    let pdp = path.starts_with("/xacml/") || path.starts_with("/admin-api/");
+    if strict && pdp && !dpop {
+        return json(401, json!({"error": "invalid_token"}));
+    }
+    let cached = |token: &str, body: String| -> (u16, &'static str, String, String) {
+        let etag = format!("\"{token}\"");
+        if strict && headers.get("if-none-match").is_some_and(|v| v == &etag) {
+            return (304, "application/json", String::new(), format!("etag: {etag}\r\n"));
+        }
+        let extra = if strict { format!("etag: {etag}\r\n") } else { String::new() };
+        (200, "application/json", body, extra)
+    };
     match path {
-        p if p.starts_with("/gnap/continue/") && method == "DELETE" => (204, "application/json", String::new()),
+        p if p.starts_with("/gnap/continue/") && method == "DELETE" => (204, "application/json", String::new(), String::new()),
+        "/gnap" if method == "OPTIONS" => json(200, json!({
+            "grant_request_endpoint": format!("{}/gnap", realm.realm()),
+            "key_proofs_supported": ["httpsig"]
+        })),
+        "/gnap" if method == "POST" => json(200, json!({
+            "access_token": {"value": "app-token", "access": ["orders.read", "ssf.manage"], "expires_in": 3600}
+        })),
         "/oauth2/token" => json(200, json!({"access_token": "pep-token", "token_type": "DPoP", "expires_in": 300})),
         "/xacml/pep/register" => json(201, json!({"registered": true, "identity": format!("uid=pep-{},ou=users,dc=example,dc=com", realm.name)})),
-        "/xacml/pep/heartbeat" => json(200, json!({"acknowledged": true, "current": true})),
-        "/xacml/pep/authzen-catalogue" => json(200, realm.catalogue.clone()),
-        "/xacml/pep/policies" => json(200, realm.policies.clone()),
+        "/xacml/pep/heartbeat" => {
+            if strict {
+                json(200, json!({"acknowledged": true, "syncToken": "p1", "current": true, "action": ""}))
+            } else {
+                json(200, json!({"acknowledged": true, "current": true}))
+            }
+        }
+        "/xacml/pep/authzen-catalogue" => cached("c1", realm.catalogue.to_string()),
+        "/xacml/pep/policies" => cached("p1", realm.policies.to_string()),
         "/admin-api/pep-audit" => json(200, json!({"acknowledged": 0})),
-        "/xacml/pip" => (200, "application/xml", pip_answer(&realm.directory, body)),
+        "/xacml/pip" => {
+            let xml = if strict { pip_marked(body, ">gnap-demo-user<") } else { pip_answer(&realm.directory, body) };
+            (200, "application/xml", xml, String::new())
+        }
         "/access/v1/evaluation" => json(500, json!({"error": "this stub decides nothing; the PEP ran in central mode"})),
         _ => json(404, json!({"error": "not_found"})),
     }
+}
+
+/// attr1 is abc123 only when `marker` occurs in the PIP body.
+fn pip_marked(query: &str, marker: &str) -> String {
+    let value = if query.contains(marker) { "abc123" } else { "not-abc123" };
+    format!(
+        "<PIPResponse xmlns=\"urn:sts:xacml:pip:1.0\"><Attributes xmlns=\"urn:oasis:names:tc:xacml:3.0:core:schema:wd-17\" Category=\"urn:oasis:names:tc:xacml:1.0:subject-category:access-subject\"><Attribute AttributeId=\"urn:sts:xacml:attribute:attr1\" IncludeInResult=\"false\"><AttributeValue DataType=\"http://www.w3.org/2001/XMLSchema#string\">{value}</AttributeValue></Attribute></Attributes></PIPResponse>"
+    )
 }
 
 /// The directory's attributes for the PIP query's subject, every one of

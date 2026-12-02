@@ -9,13 +9,16 @@ use crate::keys::public_key_object;
 use crate::proof::{detached_jws, interaction_hash, sign_request};
 use crate::subject::{person_from, IdCheck, Person};
 use crate::urlutil::{href, is_loopback, origin, well_known};
-use rand::RngCore;
+use rand::Rng;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const MAX_PENDING: usize = 1000;
+const MAX_USED: usize = 1000;
 
 const FRONT: &[&str] = &["access_token", "id_token", "token", "value", "continue", "refresh_token"];
 
@@ -62,8 +65,19 @@ struct State {
     assertions: Vec<String>,
     jwks: Option<Vec<Map<String, Value>>>,
     pending: HashMap<String, Pending>,
+    /// The ids of `pending` in the order they were started (ids no longer
+    /// pending are skipped), so the oldest is the one evicted.
+    order: VecDeque<String>,
     used: VecDeque<String>,
+    /// The continuation URIs of the grants this client revoked, newest
+    /// last, so `decide_grant` denies them without asking.
+    #[cfg(feature = "pep")]
+    revoked: VecDeque<String>,
 }
+
+/// How many revoked grants `decide_grant` remembers.
+#[cfg(feature = "pep")]
+const REVOKED_REMEMBERED: usize = 10_000;
 
 pub struct Client {
     pub config: Config,
@@ -72,7 +86,21 @@ pub struct Client {
 
 impl Client {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, Error> {
-        Ok(Self::new(read_file(path.as_ref())?))
+        Self::create(read_file(path.as_ref())?)
+    }
+
+    /// `new`, and then starts the embedded PEP when the configuration has a
+    /// `pep` section (the `pep` feature): its registration and, in `local`
+    /// mode, the first policy pull, then its own thread. An unreachable
+    /// service is retried there, and decisions are `Unavailable` until then.
+    /// Without a `pep` section this is `new`.
+    pub fn create(config: Config) -> Result<Self, Error> {
+        let client = Self::new(config);
+        #[cfg(feature = "pep")]
+        if let Some(pep) = &client.config.pep {
+            pep.start().map_err(|e| fail("config", e.message))?;
+        }
+        Ok(client)
     }
 
     pub fn resolve(raw: &Value, base_dir: &Path) -> Result<Config, Error> {
@@ -91,7 +119,10 @@ impl Client {
                 assertions,
                 jwks: None,
                 pending: HashMap::new(),
+                order: VecDeque::new(),
                 used: VecDeque::new(),
+                #[cfg(feature = "pep")]
+                revoked: VecDeque::new(),
             }),
         }
     }
@@ -117,7 +148,7 @@ impl Client {
             return Err(fail("config", "access is required"));
         }
         let mut nonce = [0u8; 24];
-        rand::thread_rng().fill_bytes(&mut nonce);
+        rand::rng().fill_bytes(&mut nonce);
         let client_nonce = crate::codec::b64url(&nonce);
         let mut body = Map::new();
         body.insert("access_token".into(), Value::Object(Map::from_iter([("access".into(), Value::Array(rights))])));
@@ -163,6 +194,30 @@ impl Client {
         Err(fail("protocol", "the grant response has neither an interaction nor an access token"))
     }
 
+    /// A grant for the client ITSELF (RFC 9635 section 2.3.3): no interaction, no subject and no
+    /// user, so it acts for nobody. It is what a Shared Signals receiver authenticates with, never a
+    /// person's grant. The authorization server must trust this client to skip interaction; when it
+    /// answers with an interaction instead, this is an error.
+    pub fn request_client_grant(&self, access: Option<Vec<Value>>) -> Result<Grant, Error> {
+        self.discover()?;
+        let rights = access.unwrap_or_else(|| self.config.access.clone());
+        if rights.is_empty() {
+            return Err(fail("config", "access is required"));
+        }
+        let mut body = Map::new();
+        body.insert("access_token".into(), Value::Object(Map::from_iter([("access".into(), Value::Array(rights))])));
+        body.insert("client".into(), self.client_member()?);
+        let answer = self.signed_json("POST", &self.config.grant_endpoint, Some(&Value::Object(body)), None)?;
+        self.remember_instance(answer.as_ref());
+        if !has_token(answer.as_ref()) {
+            return Err(fail("protocol", "the authorization server issued no client-only grant; it must trust this client to skip interaction"));
+        }
+        self.grant_from(answer.as_ref().unwrap_or(&Value::Null), None, None)
+    }
+
+    /// Finishes a redirect. The hash is consumed once: of concurrent finishes of the same
+    /// interaction exactly one continues the grant. It runs on the caller's thread and may SLEEP
+    /// there for the continuation's `wait` and any `too_fast` answer (at most `maxWaitSec`).
     pub fn finish_redirect(&self, query: impl QuerySource, allowed: &[impl AsRef<str>]) -> Result<Finished, Error> {
         let names = query.names()?;
         let injected: Vec<&str> = FRONT.iter().copied().filter(|name| names.contains_key(*name)).collect();
@@ -190,6 +245,7 @@ impl Client {
         self.finish(found, interact.unwrap(), digest.unwrap())
     }
 
+    /// Finishes a push. The same one-time and blocking rules as [`Client::finish_redirect`].
     pub fn finish_push(&self, body: &Value) -> Result<Finished, Error> {
         let Some(doc) = body.as_object() else { return Err(fail("validation", "a push finish is a JSON object")) };
         let digest = doc.get("hash").and_then(as_str).map(|s| s.to_string());
@@ -238,7 +294,51 @@ impl Client {
         let cont = grant.continuation.as_ref().ok_or_else(|| fail("protocol", "this grant has no continuation, so it cannot be revoked"))?;
         self.check_origin(&cont.uri, "continue.uri")?;
         self.signed_json("DELETE", &cont.uri, None, Some(&cont.access_token))?;
+        #[cfg(feature = "pep")]
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.revoked.len() >= REVOKED_REMEMBERED {
+                state.revoked.pop_front();
+            }
+            state.revoked.push_back(cont.uri.clone());
+        }
         Ok(())
+    }
+
+    /// The embedded PEP, when the configuration has a `pep` section.
+    #[cfg(feature = "pep")]
+    pub fn pep(&self) -> Option<&std::sync::Arc<crate::pep::Pep>> {
+        self.config.pep.as_ref()
+    }
+
+    /// Decides one access for the person a grant named, with the embedded
+    /// PEP. With no `pep` section the answer is `Unavailable`: nothing here
+    /// permits by default.
+    #[cfg(feature = "pep")]
+    pub fn decide(&self, person: &Person, access: &crate::pep::Access) -> crate::pep::Decision {
+        match &self.config.pep {
+            Some(pep) => pep.decide(&crate::pep::subject_for(person), access),
+            None => crate::pep::Decision::Unavailable { why: "no pep section is configured".into() },
+        }
+    }
+
+    /// `decide` for a grant's subject. A grant that has ended is denied
+    /// without asking: one with no subject (nobody signed in), one this
+    /// client revoked, or one whose access token has expired (rotate it
+    /// with `ensure_fresh` and decide on the grant that returns).
+    #[cfg(feature = "pep")]
+    pub fn decide_grant(&self, grant: &Grant, access: &crate::pep::Access) -> crate::pep::Decision {
+        let deny = |why: &str| crate::pep::Decision::Deny { why: why.into() };
+        let Some(person) = &grant.subject else { return deny("the grant names no subject") };
+        if let Some(cont) = &grant.continuation {
+            if self.state.lock().unwrap().revoked.iter().any(|uri| uri == &cont.uri) {
+                return deny("the grant was revoked");
+            }
+        }
+        if grant.expires_at.is_some_and(|at| at <= now_ms()) {
+            return deny("the grant's access token has expired");
+        }
+        self.decide(person, access)
     }
 
     pub fn ensure_fresh(&self, grant: &Grant) -> Result<Grant, Error> {
@@ -367,12 +467,17 @@ impl Client {
         let cutoff = now - self.config.transaction_ttl_sec * 1000.0;
         state.pending.retain(|_, value| value.created_at >= cutoff);
         state.pending.insert(item.id.clone(), item.clone());
-        while state.pending.len() > 1000 {
-            if let Some(key) = state.pending.keys().next().cloned() {
-                state.pending.remove(&key);
-            } else {
-                break;
-            }
+        state.order.push_back(item.id.clone());
+        // Past the cap the OLDEST grant in progress goes, never an arbitrary one: a HashMap's
+        // first key is any entry, and evicting it could end the sign-in a person just started.
+        while state.pending.len() > MAX_PENDING {
+            let Some(oldest) = state.order.pop_front() else { break };
+            state.pending.remove(&oldest);
+        }
+        // Ids finished or expired stay in `order` until they reach the front; keep it bounded.
+        if state.order.len() > MAX_PENDING * 2 {
+            let State { order, pending, .. } = &mut *state;
+            order.retain(|id| pending.contains_key(id));
         }
         Ok(item)
     }
@@ -400,18 +505,24 @@ impl Client {
             found = Some(item.clone());
             break;
         }
-        found.ok_or_else(|| fail("validation", if use_allow { "this finish is not a sign-in this browser started" } else { "the interaction hash matches no grant in progress" }))
+        let Some(found) = found else {
+            return Err(fail("validation", if use_allow { "this finish is not a sign-in this browser started" } else { "the interaction hash matches no grant in progress" }));
+        };
+        // The match, the removal of the grant in progress and the record of the hash are ONE
+        // critical section. Released between them, two finishes of the same interaction both
+        // matched and both continued the grant (#47).
+        state.pending.remove(&found.id);
+        state.used.push_back(digest.to_string());
+        while state.used.len() > MAX_USED {
+            state.used.pop_front();
+        }
+        Ok(found)
     }
 
-    fn finish(&self, item: Pending, interact_ref: String, digest: String) -> Result<Finished, Error> {
-        {
-            let mut state = self.state.lock().unwrap();
-            state.pending.remove(&item.id);
-            state.used.push_back(digest);
-            while state.used.len() > 1000 {
-                state.used.pop_front();
-            }
-        }
+    /// Continues a matched grant. It runs on the caller's thread and SLEEPS there: first until the
+    /// continuation's `wait` has passed, then for each `too_fast` answer, never longer in all than
+    /// `maxWaitSec`. Call it from a request thread that may block, or from `spawn_blocking`.
+    fn finish(&self, item: Pending, interact_ref: String, _digest: String) -> Result<Finished, Error> {
         let due = item.continue_not_before - now_ms();
         if due > 0.0 {
             let cap = self.config.max_wait_sec * 1000.0;

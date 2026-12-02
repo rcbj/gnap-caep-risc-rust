@@ -19,6 +19,10 @@ pub struct Display {
 pub struct SsfConfig {
     pub transmitter: String,
     pub poll_interval_ms: i64,
+    /// `ssf.addSubjects` (default `true`): the receiver tells the
+    /// transmitter, by Add Subject and Remove Subject, which people are
+    /// signed in here (`ReceiverOpt::add_subjects`).
+    pub add_subjects: bool,
 }
 
 pub struct Config {
@@ -44,6 +48,10 @@ pub struct Config {
     pub max_wait_sec: f64,
     pub transaction_ttl_sec: f64,
     pub ssf: Option<SsfConfig>,
+    /// The embedded iya-sts PEP from the `pep` section (the `pep` feature),
+    /// built but not started: [`crate::Client::create`] starts it.
+    #[cfg(feature = "pep")]
+    pub pep: Option<std::sync::Arc<crate::pep::Pep>>,
 }
 
 pub fn resolve(raw: &Value, base_dir: &Path) -> Result<Config, Error> {
@@ -141,8 +149,26 @@ pub fn resolve(raw: &Value, base_dir: &Path) -> Result<Config, Error> {
             return Err(fail("config", "ssf.transmitter must be an http(s) URL"));
         } else {
             let interval = raw_ssf.and_then(|ssf| ssf.get("pollIntervalMs")).and_then(as_f64).unwrap_or(0.0) as i64;
-            Some(SsfConfig { transmitter, poll_interval_ms: interval })
+            let add_subjects = match raw_ssf.and_then(|ssf| ssf.get("addSubjects")) {
+                None | Some(Value::Null) => true,
+                Some(value) => as_bool(value).ok_or_else(|| fail("config", "ssf.addSubjects must be true or false"))?,
+            };
+            Some(SsfConfig { transmitter, poll_interval_ms: interval, add_subjects })
         }
+    };
+    let pep_section = doc.get("pep").filter(|value| !value.is_null());
+    #[cfg(not(feature = "pep"))]
+    if pep_section.is_some() {
+        return Err(fail("config", "pep is configured, and this build has no embedded PEP (the gnap-caep-risc `pep` feature)"));
+    }
+    #[cfg(feature = "pep")]
+    let pep = match pep_section {
+        None => None,
+        Some(section) => Some(crate::pep::build(
+            section,
+            &crate::pep::Defaults { grant_endpoint: &grant_endpoint, application: &application, signals: ssf.is_some(), tls_ca: &tls_ca, base_dir },
+            &key,
+        )?),
     };
     let display = doc.get("display").and_then(|v| v.as_object()).and_then(|display| {
         let name = display.get("name").and_then(as_str).map(|s| s.to_string());
@@ -176,6 +202,8 @@ pub fn resolve(raw: &Value, base_dir: &Path) -> Result<Config, Error> {
         max_wait_sec: number_or(doc, "maxWaitSec", 30.0),
         transaction_ttl_sec: number_or(doc, "transactionTtlSec", 600.0),
         ssf,
+        #[cfg(feature = "pep")]
+        pep,
     })
 }
 

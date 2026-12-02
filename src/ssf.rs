@@ -7,7 +7,7 @@ use crate::http::{self, TlsOpt};
 use crate::keys::verify_jwk;
 use crate::urlutil::well_known;
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -147,14 +147,23 @@ fn supported_algs() -> &'static str {
     "RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, ES512, EdDSA, Ed25519"
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct TrackedSession {
     pub local_id: String,
     pub person: Option<String>,
     pub email: Option<String>,
     pub idp_session: Option<String>,
+    /// The GNAP grant this sign-in holds (`Grant::grant_id`). iya-sts names
+    /// a revoked grant's session `gnap-grant:<id>` in `session-revoked`, so
+    /// that event ends exactly the sign-ins holding the grant.
+    pub grant_id: Option<String>,
     pub expires_at: Option<f64>,
 }
+
+/// The prefix iya-sts gives a GNAP grant's id where an event names a
+/// session (`gnap-grant:<id>`), so it is never mistaken for a sign-on
+/// session id of the same bytes.
+pub const GRANT_SESSION_PREFIX: &str = "gnap-grant:";
 
 struct Index {
     sessions: Vec<TrackedSession>,
@@ -265,6 +274,8 @@ pub struct SignalEvent {
 pub type EndFn = dyn Fn(&[String], &mut SignalEvent) + Send + Sync;
 pub type HeaderFn = dyn Fn(&str, &str, Option<&str>) -> Vec<(String, String)> + Send + Sync;
 type HandlerFn = dyn Fn(&SignalEvent) + Send + Sync;
+/// Receives the receiver's error lines (see `ReceiverOpt::on_error`).
+pub type ErrorFn = dyn Fn(&str) + Send + Sync;
 
 pub struct ReceiverOpt {
     pub transmitter: String,
@@ -276,6 +287,26 @@ pub struct ReceiverOpt {
     pub description: Option<String>,
     pub poll_interval_ms: i64,
     pub max_events: i64,
+    /// Where the receiver's error lines go: a failed poll, a refused SET, a
+    /// handler that panicked, and a stream update the transmitter refused.
+    /// `None` prints them to standard output, as before.
+    pub on_error: Option<Arc<ErrorFn>>,
+    /// Tell the transmitter which subjects this application cares about
+    /// (SSF 1.0 §8.1.3.2 and §8.1.3.3): Add Subject when `track` starts
+    /// following a person's first sign-in, Remove Subject when the last one
+    /// ends (`untrack`, or an event that ends it). Default `true`, from
+    /// `ssf.addSubjects`. With `pep` (when it wants events), `start` also adds
+    /// the application (`{format: opaque, id: <application>}`) and never
+    /// removes it, so `pep-policies-changed` still reaches a stream that names
+    /// people. Skipped when the transmitter publishes no
+    /// `add_subject_endpoint` (or `remove_subject_endpoint`, for removal).
+    pub add_subjects: bool,
+    /// The client's embedded PEP (`client.pep().cloned()`; the `pep`
+    /// feature). When it wants policy events (`local`, or `central` with a
+    /// Permit cache), the receiver asks for `pep-policies-changed` and hands
+    /// each verified one to it.
+    #[cfg(feature = "pep")]
+    pub pep: Option<Arc<crate::pep::Pep>>,
 }
 
 impl ReceiverOpt {
@@ -290,6 +321,10 @@ impl ReceiverOpt {
             description: None,
             poll_interval_ms: 5000,
             max_events: 50,
+            on_error: None,
+            add_subjects: true,
+            #[cfg(feature = "pep")]
+            pep: None,
         }
     }
 
@@ -310,6 +345,9 @@ struct Inner {
     errs: Map<String, Value>,
     index: Index,
     handlers: HashMap<String, Vec<Arc<HandlerFn>>>,
+    /// The subjects the transmitter accepted from Add Subject (by
+    /// `subject_key`), so Remove Subject goes only for those.
+    added: HashSet<String>,
 }
 
 struct Flight {
@@ -328,9 +366,26 @@ struct Shared {
     description: Option<String>,
     interval: i64,
     max_events: i64,
+    on_error: Option<Arc<ErrorFn>>,
+    add_subjects: bool,
+    /// The PEP whose policy events this stream carries, told by `start`
+    /// whether the stream does.
+    #[cfg(feature = "pep")]
+    pep: Option<Arc<crate::pep::Pep>>,
+    /// What the stream carries for the PEP (`Requested` or `Excluded`), once
+    /// `start` knows: a failed poll reports `Down`, and the next good one this.
+    #[cfg(feature = "pep")]
+    pep_stream: Mutex<Option<crate::pep::EventStream>>,
     inner: Mutex<Inner>,
     flight: Mutex<Option<Arc<Flight>>>,
     running: AtomicBool,
+    /// Held by `start` and `stop` from beginning to end, so two starts never
+    /// spawn two poll threads and a stop never races a start (#47).
+    life: Mutex<()>,
+    /// One lock per subject key, held while Add or Remove Subject is decided
+    /// and sent for that subject, so a concurrent track and untrack of the
+    /// same person are applied in order (#47).
+    subject_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
     entered: Mutex<bool>,
     entered_cv: Condvar,
@@ -349,17 +404,42 @@ impl SignalsReceiver {
         if !transmitter.starts_with("https://") && !transmitter.starts_with("http://") {
             return Err(fail("config", "transmitter must be an http(s) URL"));
         }
+        #[allow(unused_mut)]
+        let mut events = opt.events_requested.unwrap_or_else(default_events);
+        #[allow(unused_mut)]
+        let mut handlers: HashMap<String, Vec<Arc<HandlerFn>>> = HashMap::new();
+        // The embedded PEP's policy events ride this stream (iya-sts#1206 D4).
+        #[cfg(feature = "pep")]
+        let event_pep = opt.pep.filter(|pep| crate::pep::wants_events(pep));
+        #[cfg(feature = "pep")]
+        if let Some(pep) = event_pep.clone() {
+            if !events.iter().any(|e| e == crate::pep::POLICIES_CHANGED_EVENT) {
+                events.push(crate::pep::POLICIES_CHANGED_EVENT.to_string());
+            }
+            // `handle` runs handlers only after the SET verified; the PEP
+            // treats the event as a hint and pulls with its own token.
+            let handler: Arc<HandlerFn> = Arc::new(move |event: &SignalEvent| {
+                pep.on_policy_event(&event.payload);
+            });
+            handlers.insert(crate::pep::POLICIES_CHANGED_EVENT.to_string(), vec![handler]);
+        }
         Ok(Self {
             shared: Arc::new(Shared {
                 transmitter,
                 on_end: opt.on_end,
                 headers: opt.headers,
                 tls: opt.tls,
-                events: opt.events_requested.unwrap_or_else(default_events),
+                events,
                 end_on: opt.end_on.unwrap_or_else(default_ending),
                 description: opt.description,
                 interval: opt.poll_interval_ms,
                 max_events: opt.max_events,
+                on_error: opt.on_error,
+                add_subjects: opt.add_subjects,
+                #[cfg(feature = "pep")]
+                pep: event_pep,
+                #[cfg(feature = "pep")]
+                pep_stream: Mutex::new(None),
                 inner: Mutex::new(Inner {
                     config: None,
                     stream: None,
@@ -368,10 +448,13 @@ impl SignalsReceiver {
                     ack: Vec::new(),
                     errs: Map::new(),
                     index: Index { sessions: Vec::new(), max: 100_000 },
-                    handlers: HashMap::new(),
+                    handlers,
+                    added: HashSet::new(),
                 }),
                 flight: Mutex::new(None),
                 running: AtomicBool::new(false),
+                life: Mutex::new(()),
+                subject_locks: Mutex::new(HashMap::new()),
                 thread: Mutex::new(None),
                 entered: Mutex::new(false),
                 entered_cv: Condvar::new(),
@@ -381,23 +464,67 @@ impl SignalsReceiver {
         })
     }
 
+    /// The event types this receiver asks its stream for.
+    pub fn events_requested(&self) -> &[String] {
+        &self.shared.events
+    }
+
     pub fn stream(&self) -> Option<Map<String, Value>> {
         self.shared.inner.lock().unwrap().stream.clone()
     }
 
+    /// Follows a local sign-in. For a person the transmitter has not been
+    /// told of yet, this also calls Add Subject (`ReceiverOpt::add_subjects`)
+    /// inline, in the caller's thread; before `start` the call waits for
+    /// `start`, which makes it for every tracked person. A refusal (a 403 is
+    /// iya-sts#2234's "no active session" race) or a failure goes to
+    /// `on_error` and is not retried; the sign-in is never failed by it.
     pub fn track(&self, session: TrackedSession) {
-        self.shared.inner.lock().unwrap().index.add(session);
+        let replaced = {
+            let mut inner = self.shared.inner.lock().unwrap();
+            let replaced = inner.index.sessions.iter().find(|one| one.local_id == session.local_id).cloned();
+            inner.index.add(session.clone());
+            replaced
+        };
+        if let Some(old) = replaced {
+            self.shared.subject_gone(&old);
+        }
+        self.shared.subject_added(&session);
     }
 
+    /// The sign-ins followed now (expired ones are not), as a host's status
+    /// page shows them.
+    pub fn tracked_sessions(&self) -> Vec<TrackedSession> {
+        let inner = self.shared.inner.lock().unwrap();
+        let now = now_ms();
+        inner.index.sessions.iter().filter(|one| one.expires_at.map(|at| at > now).unwrap_or(true)).cloned().collect()
+    }
+
+    /// Stops following a local sign-in. When it was the person's last one,
+    /// this also calls Remove Subject inline (for a subject the transmitter
+    /// accepted), reporting a refusal to `on_error`.
     pub fn untrack(&self, local_id: &str) {
-        self.shared.inner.lock().unwrap().index.remove(local_id);
+        let gone = {
+            let mut inner = self.shared.inner.lock().unwrap();
+            let gone = inner.index.sessions.iter().find(|one| one.local_id == local_id).cloned();
+            inner.index.remove(local_id);
+            gone
+        };
+        if let Some(gone) = gone {
+            self.shared.subject_gone(&gone);
+        }
     }
 
     pub fn on(&self, kind: &str, handler: Arc<HandlerFn>) {
         self.shared.inner.lock().unwrap().handlers.entry(kind.to_string()).or_default().push(handler);
     }
 
+    /// Starts the poll thread, once: concurrent starts are serialised and
+    /// the second returns `Ok` on the running receiver. It makes network
+    /// calls (discovery, keys, the stream, Add Subject) on the caller's
+    /// thread, and a concurrent `stop` waits for it.
     pub fn start(&self) -> Result<(), Error> {
+        let _life = self.shared.life.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if self.shared.running.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -408,6 +535,15 @@ impl SignalsReceiver {
         self.store_config(config);
         self.jwks(true)?;
         let stream = self.ensure_stream()?;
+        // The PEP's heartbeat says whether this stream carries its event.
+        #[cfg(feature = "pep")]
+        if let Some(pep) = &self.shared.pep {
+            let carries = |name: &str| stream.get(name).and_then(Value::as_array).map(|list| list.iter().any(|v| v.as_str() == Some(crate::pep::POLICIES_CHANGED_EVENT)));
+            let carried = carries("events_delivered").or_else(|| carries("events_requested")).unwrap_or(true);
+            let state = if carried { crate::pep::EventStream::Requested } else { crate::pep::EventStream::Excluded };
+            pep.set_event_stream(state);
+            *self.shared.pep_stream.lock().unwrap() = Some(state);
+        }
         let endpoint = stream.get("delivery").and_then(|v| v.as_object()).and_then(|d| d.get("endpoint_url")).and_then(|v| v.as_str()).unwrap_or("").to_string();
         if endpoint.is_empty() {
             return Err(fail("ssf", "the stream has no poll endpoint_url"));
@@ -418,6 +554,29 @@ impl SignalsReceiver {
         {
             let mut inner = self.shared.inner.lock().unwrap();
             inner.stream = Some(stream);
+        }
+        // A transmitter narrows a stream that names subjects to those subjects
+        // (iya-sts; SSF 1.0 8.1.3). `pep-policies-changed` is about the
+        // application the PEP is embedded in: iya-sts's complex subject whose
+        // `application` member is {format: opaque, id: <application>}, which
+        // GNAP's subject scope (iya-sts#2028) lets through to the
+        // application's own stream. Once people are added, the stream would
+        // stop carrying it unless the application is named too; so a receiver
+        // whose PEP wants events names it here, before anyone, and never
+        // removes it.
+        #[cfg(feature = "pep")]
+        if self.shared.add_subjects {
+            if let Some(pep) = &self.shared.pep {
+                let application = pep.config().application.clone();
+                if !application.is_empty() {
+                    self.shared.add_subject(serde_json::json!({"format": "opaque", "id": application}), "the application its PEP hears about");
+                }
+            }
+        }
+        // The people tracked before the stream was known: Add Subject now.
+        let tracked: Vec<TrackedSession> = self.shared.inner.lock().unwrap().index.sessions.clone();
+        for session in &tracked {
+            self.shared.subject_added(session);
         }
         *self.shared.entered.lock().unwrap() = false;
         self.shared.running.store(true, Ordering::SeqCst);
@@ -431,11 +590,20 @@ impl SignalsReceiver {
         Ok(())
     }
 
+    /// Stops the poll thread and waits until it has finished. Safe to call
+    /// from any thread, any number of times, but not from a handler or
+    /// `on_end` (the poll thread would wait for itself).
     pub fn stop(&self) {
+        let _life = self.shared.life.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.shared.running.store(false, Ordering::SeqCst);
         self.shared.wait_cv.notify_all();
         if let Some(handle) = self.shared.thread.lock().unwrap().take() {
             let _ = handle.join();
+        }
+        // A stopped receiver hears nothing: the PEP polls from now on.
+        #[cfg(feature = "pep")]
+        if let Some(pep) = &self.shared.pep {
+            pep.set_event_stream(crate::pep::EventStream::Down);
         }
     }
 
@@ -541,7 +709,7 @@ impl SignalsReceiver {
                 stream.as_object().and_then(|one| one.get("delivery")).and_then(|v| v.as_object()).and_then(|d| d.get("method")).and_then(|v| v.as_str()) == Some(POLL)
                     && stream.as_object().and_then(|one| one.get("stream_id")).and_then(|v| v.as_str()).is_some()
             }) {
-                return Ok(mine.as_object().cloned().unwrap_or_default());
+                return Ok(self.with_requested_events(mine.as_object().cloned().unwrap_or_default(), &endpoint));
             }
         } else if status != 404 {
             return Err(fail("ssf", format!("listing the streams at {endpoint} answered {status}: {}", clip(&listed))));
@@ -561,9 +729,56 @@ impl SignalsReceiver {
         }
         Ok(stream.unwrap())
     }
+
+    /// A stream found rather than created can predate an event type this
+    /// receiver asks for now: the embedded PEP's `pep-policies-changed`,
+    /// added once the configuration gained a `pep` section (or moved from
+    /// `central` to `local`). Reused as it was, the transmitter never sends
+    /// that type and the PEP hears of a change only on its fallback poll.
+    /// PATCH merges the missing types in (SSF 1.0, updating a stream). A
+    /// transmitter that refuses leaves the stream as it was, and the refusal
+    /// goes to `on_error`; the receiver still starts.
+    fn with_requested_events(&self, stream: Map<String, Value>, endpoint: &str) -> Map<String, Value> {
+        let listed = |name: &str| stream.get(name).and_then(Value::as_array).map(|list| list.iter().filter_map(|v| v.as_str().map(str::to_string)).collect::<Vec<_>>());
+        let Some(requested) = listed("events_requested").or_else(|| listed("events_delivered")) else {
+            return stream;
+        };
+        let missing: Vec<String> = self.shared.events.iter().filter(|e| !requested.contains(e)).cloned().collect();
+        if missing.is_empty() {
+            return stream;
+        }
+        let stream_id = stream.get("stream_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let mut merged = requested;
+        merged.extend(missing.iter().cloned());
+        let body = serde_json::json!({"stream_id": stream_id, "events_requested": merged});
+        let line = match self.shared.call("PATCH", endpoint, Some(&body)) {
+            Ok((200, Value::Object(mut updated))) if updated.get("stream_id").and_then(|v| v.as_str()) == Some(stream_id.as_str()) => {
+                if !updated.contains_key("delivery") {
+                    if let Some(delivery) = stream.get("delivery") {
+                        updated.insert("delivery".into(), delivery.clone());
+                    }
+                }
+                return updated;
+            }
+            Ok((status, parsed)) => format!("ssf: adding {} to stream {stream_id} answered {status}: {}", missing.join(", "), clip(&parsed)),
+            Err(err) => format!("ssf: adding {} to stream {stream_id} failed: {err}", missing.join(", ")),
+        };
+        self.shared.report(&line);
+        stream
+    }
 }
 
 impl Shared {
+    /// An error line to `on_error`, or to standard output without one.
+    fn report(&self, line: &str) {
+        match &self.on_error {
+            Some(hook) => {
+                let _ = catch_unwind(AssertUnwindSafe(|| hook(line)));
+            }
+            None => println!("{line}"),
+        }
+    }
+
     fn background(self: Arc<Self>) {
         {
             let mut entered = self.entered.lock().unwrap();
@@ -579,7 +794,7 @@ impl Shared {
                 Ok(true) => delay = 0,
                 Ok(false) => {}
                 Err(err) => {
-                    println!("ssf: poll failed: {err}");
+                    self.report(&format!("ssf: poll failed: {err}"));
                     delay = (self.interval.saturating_mul(4)).min(60_000);
                 }
             }
@@ -612,6 +827,16 @@ impl Shared {
             return flight.result.lock().unwrap().clone().unwrap_or_else(|| Err(fail("ssf", "the poll failed")));
         }
         let result = self.poll_now();
+        // The PEP's view of the stream follows the polls: down while they
+        // fail (it polls its own policies instead), and what the stream
+        // carries again once one succeeds.
+        #[cfg(feature = "pep")]
+        if let Some(pep) = &self.pep {
+            let state = if result.is_ok() { *self.pep_stream.lock().unwrap() } else { Some(crate::pep::EventStream::Down) };
+            if let Some(state) = state {
+                pep.set_event_stream(state);
+            }
+        }
         *flight.result.lock().unwrap() = Some(result.clone());
         *flight.done.lock().unwrap() = true;
         flight.cv.notify_all();
@@ -672,7 +897,7 @@ impl Shared {
             match self.handle(&jti, &token) {
                 Ok(()) => self.inner.lock().unwrap().ack.push(jti),
                 Err(err) => {
-                    println!("ssf: SET {jti} refused: {err}");
+                    self.report(&format!("ssf: SET {jti} refused: {err}"));
                     let code = if err.code == "signature" { "invalid_key" } else { "invalid_request" };
                     let mut problem = Map::new();
                     problem.insert("err".into(), Value::String(code.into()));
@@ -749,13 +974,22 @@ impl Shared {
             if ends {
                 let outcome = catch_unwind(AssertUnwindSafe(|| (self.on_end)(&sessions, &mut event)));
                 if outcome.is_err() {
-                    println!("ssf: onEndSessions threw for {kind} (SET {jti} is still acknowledged)");
+                    self.report(&format!("ssf: onEndSessions threw for {kind} (SET {jti} is still acknowledged)"));
                     event.ended = false;
                 }
                 if event.ended {
-                    let mut inner = self.inner.lock().unwrap();
-                    for local_id in &sessions {
-                        inner.index.remove(local_id);
+                    let gone: Vec<TrackedSession> = {
+                        let mut inner = self.inner.lock().unwrap();
+                        let gone = inner.index.sessions.iter().filter(|one| sessions.contains(&one.local_id)).cloned().collect();
+                        for local_id in &sessions {
+                            inner.index.remove(local_id);
+                        }
+                        gone
+                    };
+                    // On the poll thread: Remove Subject for a person whose
+                    // last sign-in the event ended.
+                    for session in &gone {
+                        self.subject_gone(session);
                     }
                 }
             }
@@ -769,7 +1003,7 @@ impl Shared {
             };
             for handler in handlers {
                 if catch_unwind(AssertUnwindSafe(|| handler(&event))).is_err() {
-                    println!("ssf: a handler for {kind} threw (SET {jti} is still acknowledged)");
+                    self.report(&format!("ssf: a handler for {kind} threw (SET {jti} is still acknowledged)"));
                 }
             }
         }
@@ -782,7 +1016,10 @@ impl Shared {
         }
         let mut inner = self.inner.lock().unwrap();
         if let Some(idp) = subject.get("idp_session").and_then(|v| v.as_str()) {
-            let found = inner.index.find(|session| session.idp_session.as_deref() == Some(idp));
+            // The session an event names is a sign-on session at the provider, or a GNAP grant
+            // (`gnap-grant:<id>`), which only the sign-ins holding that grant match.
+            let grant = idp.strip_prefix(GRANT_SESSION_PREFIX).filter(|id| !id.is_empty());
+            let found = inner.index.find(|session| session.idp_session.as_deref() == Some(idp) || grant.is_some_and(|id| session.grant_id.as_deref() == Some(id)));
             if !found.is_empty() || kind == Events::SESSION_REVOKED {
                 return found;
             }
@@ -795,6 +1032,116 @@ impl Shared {
             return inner.index.find(|session| session.email.as_deref() == Some(wanted.as_str()));
         }
         Vec::new()
+    }
+
+    /// The subject a tracked sign-in is followed by, in the form `handle`
+    /// matches events on: `iss_sub` with the transmitter's issuer when the
+    /// person's subject identifier is known, else `email`. `None` without
+    /// either, or before the transmitter's configuration is known.
+    fn subject_of_session(&self, session: &TrackedSession) -> Option<Value> {
+        let issuer = {
+            let inner = self.inner.lock().unwrap();
+            inner.config.as_ref().and_then(|cfg| cfg.get("issuer")).and_then(|v| v.as_str()).map(str::to_string)
+        };
+        if let Some(person) = session.person.as_deref().filter(|p| !p.is_empty()) {
+            let issuer = issuer?;
+            return Some(serde_json::json!({"format": "iss_sub", "iss": issuer, "sub": person}));
+        }
+        session.email.as_deref().filter(|e| !e.is_empty()).map(|email| serde_json::json!({"format": "email", "email": email.to_ascii_lowercase()}))
+    }
+
+    /// The endpoint (`add_subject_endpoint` or `remove_subject_endpoint`)
+    /// and the stream id, once `start` knows both.
+    fn subject_endpoint(&self, name: &str) -> Option<(String, String)> {
+        let inner = self.inner.lock().unwrap();
+        let endpoint = inner.config.as_ref()?.get(name)?.as_str()?.to_string();
+        let stream_id = inner.stream.as_ref()?.get("stream_id")?.as_str()?.to_string();
+        (!endpoint.is_empty()).then_some((endpoint, stream_id))
+    }
+
+    /// Add Subject for `session`'s person when a tracked sign-in of theirs
+    /// remains and the transmitter has not accepted the subject yet.
+    fn subject_added(&self, session: &TrackedSession) {
+        self.reconcile_subject(session);
+    }
+
+    /// Remove Subject for `session`'s person when no tracked sign-in of
+    /// theirs remains and the transmitter had accepted the subject.
+    fn subject_gone(&self, session: &TrackedSession) {
+        self.reconcile_subject(session);
+    }
+
+    /// Decides Add or Remove Subject for one person from the index as it is
+    /// NOW, under that subject's own lock, and sends it. Every track and
+    /// untrack calls this after changing the index, so whichever call runs
+    /// last sees the final index: the transmitter ends with the subject
+    /// exactly when a tracked sign-in of the person remains. Sent inline and
+    /// unordered, a concurrent track and untrack of the same person could
+    /// leave a signed-in person removed or a signed-out one added (#47).
+    fn reconcile_subject(&self, session: &TrackedSession) {
+        if !self.add_subjects {
+            return;
+        }
+        let Some(subject) = self.subject_of_session(session) else { return };
+        let key = subject.to_string();
+        let lock = {
+            let mut locks = self.subject_locks.lock().unwrap();
+            locks.entry(key.clone()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+        };
+        {
+            let _held = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let tracked = {
+                let inner = self.inner.lock().unwrap();
+                inner.index.sessions.clone()
+            };
+            let wanted = tracked.iter().any(|other| self.subject_of_session(other).map(|s| s.to_string()).as_deref() == Some(key.as_str()));
+            let added = self.inner.lock().unwrap().added.contains(&key);
+            if wanted && !added {
+                self.add_subject(subject, "a signed-in person");
+            } else if !wanted && added {
+                self.remove_subject(subject, &key);
+            }
+        }
+        let mut locks = self.subject_locks.lock().unwrap();
+        // Ours and the map's: nobody else is waiting on this subject.
+        if locks.get(&key).map(|one| Arc::strong_count(one) == 2).unwrap_or(false) {
+            locks.remove(&key);
+        }
+    }
+
+    /// Add Subject for `subject` (`what` names it in a reported line, never
+    /// its identifier), once: a subject the transmitter accepted is not sent
+    /// again.
+    fn add_subject(&self, subject: Value, what: &str) {
+        let Some((endpoint, stream_id)) = self.subject_endpoint("add_subject_endpoint") else { return };
+        let key = subject.to_string();
+        if self.inner.lock().unwrap().added.contains(&key) {
+            return;
+        }
+        let format = subject["format"].as_str().unwrap_or("").to_string();
+        let body = serde_json::json!({"stream_id": stream_id, "subject": subject, "verified": true});
+        match self.call("POST", &endpoint, Some(&body)) {
+            Ok((200 | 201 | 204, _)) => {
+                self.inner.lock().unwrap().added.insert(key);
+            }
+            // The person's identifier stays out of the line.
+            Ok((status, parsed)) => self.report(&format!("ssf: Add Subject ({format}) for {what} on stream {stream_id} answered {status}: {}", clip(&parsed))),
+            Err(err) => self.report(&format!("ssf: Add Subject ({format}) for {what} on stream {stream_id} failed: {err}")),
+        }
+    }
+
+    fn remove_subject(&self, subject: Value, key: &str) {
+        let Some((endpoint, stream_id)) = self.subject_endpoint("remove_subject_endpoint") else { return };
+        if !self.inner.lock().unwrap().added.remove(key) {
+            return;
+        }
+        let format = subject["format"].as_str().unwrap_or("").to_string();
+        let body = serde_json::json!({"stream_id": stream_id, "subject": subject});
+        match self.call("POST", &endpoint, Some(&body)) {
+            Ok((200 | 204, _)) => {}
+            Ok((status, parsed)) => self.report(&format!("ssf: Remove Subject ({format}) for a signed-out person on stream {stream_id} answered {status}: {}", clip(&parsed))),
+            Err(err) => self.report(&format!("ssf: Remove Subject ({format}) for a signed-out person on stream {stream_id} failed: {err}")),
+        }
     }
 
     fn call(&self, method: &str, url: &str, body: Option<&Value>) -> Result<(u16, Value), Error> {

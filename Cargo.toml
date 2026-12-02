@@ -27,7 +27,7 @@ signature = "3"
 url = "2"
 x509-parser = "0.18"
 # The embedded iya-sts PEP (the `pep` feature; iya-sts#1206).
-iya-pep = { git = "https://github.com/rcbj/iya-pep-rust", rev = "ebb1faaa73403a7a29630c63e1fe6255bf83a128", optional = true }
+iya-pep = { version = "0.1.0", optional = true }
 
 [features]
 # The embedded iya-sts PEP in `central` mode: every decision is an AuthZEN

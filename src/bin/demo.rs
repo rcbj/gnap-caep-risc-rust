@@ -2674,7 +2674,7 @@ mod tests {
             let doc = serde_json::json!({
                 "grantEndpoint": format!("{}/gnap", realm.realm()), "application": APPLICATION, "privateKey": key_pem(7),
                 "keyProof": "httpsig", "allowInsecure": true, "signals": false, "access": ["orders.read"],
-                "pep": {"name": "pep-gnap-demo", "mode": "local", "assertionKey": "pep-key.pem", "signals": false,
+                "pep": {"name": "pep-gnap-caep-risc-rust-demo", "mode": "local", "assertionKey": "pep-key.pem", "signals": false,
                         "pollIntervalMs": 2000, "heartbeatIntervalMs": 60000}
             });
             std::fs::write(dir.join("gnap.json"), doc.to_string()).unwrap();
@@ -2904,8 +2904,8 @@ mod tests {
 
         fn flow_demo(tag: &str, transmitter: &str) -> Arc<Demo> {
             let directory = serde_json::json!({
-                "gnap-demo-user": {ATTR1: "abc123"},
-                "gnap-demo-denied": {ATTR1: "not-abc123"},
+                "gnap-caep-risc-rust-demo-user": {ATTR1: "abc123"},
+                "gnap-caep-risc-rust-demo-denied": {ATTR1: "not-abc123"},
             });
             let rows = serde_json::json!([{"object": "subject", "property": "acr", "attributeId": "urn:example:acr"}]);
             let realm = stub_realm::start("demo", vec![policy_entry("gnap-caep-risc-rust-demo-fga", POLICY, true)], rows, Value::Bool(true), vec![Value::from(APPLICATION)], directory);
@@ -2917,7 +2917,7 @@ mod tests {
                 "grantEndpoint": format!("{}/gnap", realm.realm()), "application": APPLICATION, "privateKey": key_pem(7),
                 "keyProof": "httpsig", "allowInsecure": true, "access": ["orders.read"],
                 "ssf": {"transmitter": transmitter, "pollIntervalMs": 50, "addSubjects": false},
-                "pep": {"name": "pep-gnap-demo", "mode": "local", "assertionKey": "pep-key.pem", "signals": false,
+                "pep": {"name": "pep-gnap-caep-risc-rust-demo", "mode": "local", "assertionKey": "pep-key.pem", "signals": false,
                         "pollIntervalMs": 2000, "heartbeatIntervalMs": 60000}
             });
             std::fs::write(dir.join("gnap.json"), doc.to_string()).unwrap();
@@ -2985,7 +2985,7 @@ mod tests {
                 assert!(html.contains("<h1>Sign in first</h1>"), "{path}: {html}");
             }
 
-            let allowed = sign_in(&demo, "gnap-demo-user", true);
+            let allowed = sign_in(&demo, "gnap-caep-risc-rust-demo-user", true);
             let (status, home, _) = show(&demo, "GET", "/", &[], &allowed);
             assert_eq!(status, 200, "{home}");
             for part in ["role=\"tablist\"", ">Identity<", "CAEP &amp; RISC events", ">Policy enforcement<"] {
@@ -3022,7 +3022,7 @@ mod tests {
             assert!(html.contains("<h1>Not allowed</h1>"), "{html}");
             assert_counts(&demo, &allowed, 3, 2, 1);
 
-            let denied = sign_in(&demo, "gnap-demo-denied", true);
+            let denied = sign_in(&demo, "gnap-caep-risc-rust-demo-denied", true);
             let (status, home, _) = show(&demo, "GET", "/", &[], &denied);
             assert_eq!(status, 200, "{home}");
             assert!(home.contains(">Policy enforcement<"), "{home}");

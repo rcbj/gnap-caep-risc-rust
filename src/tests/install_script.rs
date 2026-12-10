@@ -71,7 +71,7 @@ fn the_demo_policy_permits_attribute_protected_on_attr1_only() {
 fn attr1_is_defined_with_an_admin_security_token_and_the_value_set() {
     let (printed, dir) = run(r#"
 api = Recorder({})
-held = mod.set_test_attribute(api, "gnap-demo-user")
+held = mod.set_test_attribute(api, "gnap-caep-risc-rust-demo-user")
 print(json.dumps({"held": held, "calls": api.calls}))
 "#, "defined");
     let _ = std::fs::remove_dir_all(&dir);
@@ -83,8 +83,8 @@ print(json.dumps({"held": held, "calls": api.calls}))
     assert_eq!(calls[0]["body"]["name"], "attr1");
     assert_eq!(calls[1]["path"], "/users/set-attribute");
     assert_eq!(calls[1]["security"], false);
-    assert_eq!(calls[1]["body"], serde_json::json!({"user": "gnap-demo-user", "attribute": "attr1", "value": "abc123"}));
-    assert!(printed.contains("gnap-demo-user has attr1=abc123"), "{printed}");
+    assert_eq!(calls[1]["body"], serde_json::json!({"user": "gnap-caep-risc-rust-demo-user", "attribute": "attr1", "value": "abc123"}));
+    assert!(printed.contains("gnap-caep-risc-rust-demo-user has attr1=abc123"), "{printed}");
 }
 
 #[test]
@@ -149,7 +149,7 @@ config.write_text(json.dumps({"grantEndpoint": "https://sts.example/gnap", "appl
 out = {}
 for case, answer in [("own", page("urn:example:gnapdemo-orders")), ("other", page("urn:example:theirs")), ("none", page("", False))]:
     api = Recorder({"/applications": answer, "/users": {"status": 200, "body": {"known": True}}})
-    mod.setup_pep(api, {"application": "gnap-caep-risc-rust-demo"}, str(config), "pep-gnap-demo", "local")
+    mod.setup_pep(api, {"application": "gnap-caep-risc-rust-demo"}, str(config), "pep-gnap-caep-risc-rust-demo", "local")
     out[case] = [c for c in api.calls if c["path"] in ("/xacml/import-alfa", "/applications/fga-enable", "/applications/fga-create-policy")]
 print(json.dumps(out))
 "#;

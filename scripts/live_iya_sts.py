@@ -34,7 +34,7 @@ saved chain for its own HTTPS client.
 --pep (or LIVE_PEP=1) adds the demo's embedded PEP: the install script sets it up
 (--pep central), the demo is checked on /orders/42 in central and then local
 mode, and the application's own policy is flipped to deny read, which local
-mode must apply by pep-policies-changed. A second test user, gnap-demo-denied,
+mode must apply by pep-policies-changed. A second test user, gnap-caep-risc-rust-demo-denied,
 gets attr1=not-abc123: GET /attribute-protected must be 200 for the first user
 and 403 for it, in both modes. iya-sts's stored XACML for the policy must be
 src/tests/demo_orders_policy.xml, what the unit tests' PEP holds. LIVE_KEEP=1
@@ -102,7 +102,7 @@ PROFILE = {
     # script (-e NAME). The key is not called "password...": the name goes on the printed
     # command line, and a static checker treats such a key as the password itself.
     "user_env": "GNAP_DEMO_USER_PASSWORD",
-    "test_user": "gnap-demo-user",
+    "test_user": "gnap-caep-risc-rust-demo-user",
 }
 
 
@@ -606,7 +606,7 @@ from configure_iya_sts import (  # noqa: E402
 PEP_LOCAL_CONFIG = "gnap.pep-local.json"
 # The second test user (#41): signed in like the first, but its attr1 is not
 # abc123, so the demo's policy refuses it GET /attribute-protected.
-DENIED_USER = "gnap-demo-denied"
+DENIED_USER = "gnap-caep-risc-rust-demo-denied"
 DENIED_VALUE = "not-abc123"
 # What the unit tests' local PEP holds (src/bin/demo.rs's `protected`): the
 # XACML iya-sts stores for the install script's orders_policy() ALFA. The

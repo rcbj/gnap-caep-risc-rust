@@ -83,7 +83,7 @@ pub struct Realm {
     pub seen: Mutex<Vec<String>>,
     /// PDP calls other than the token need `Authorization: DPoP` and a DPoP
     /// header. Policies and the catalogue send an ETag. The PIP returns attr1
-    /// abc123 only when the body contains `>gnap-demo-user<`.
+    /// abc123 only when the body contains `>gnap-caep-risc-rust-demo-user<`.
     pub strict: Mutex<bool>,
 }
 
@@ -190,7 +190,7 @@ fn serve(realm: &Realm, method: &str, path: &str, headers: &HashMap<String, Stri
         "/xacml/pep/policies" => cached("p1", realm.policies.to_string()),
         "/admin-api/pep-audit" => json(200, json!({"acknowledged": 0})),
         "/xacml/pip" => {
-            let xml = if strict { pip_marked(body, ">gnap-demo-user<") } else { pip_answer(&realm.directory, body) };
+            let xml = if strict { pip_marked(body, ">gnap-caep-risc-rust-demo-user<") } else { pip_answer(&realm.directory, body) };
             (200, "application/xml", xml, String::new())
         }
         "/access/v1/evaluation" => json(500, json!({"error": "this stub decides nothing; the PEP ran in central mode"})),

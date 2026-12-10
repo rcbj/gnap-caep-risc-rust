@@ -28,7 +28,7 @@ COPY scripts scripts
 # Chromium is the one this Playwright version drives) plus the matching Python
 # package, which the image does not carry. Only the live UI run builds it
 # (`--target ui-browser`); nothing on the host is installed.
-FROM mcr.microsoft.com/playwright/python:v1.65.2-noble AS ui-browser
+FROM mcr.microsoft.com/playwright/python:v1.65.3-noble AS ui-browser
 RUN pip3 install --no-cache-dir --break-system-packages playwright==1.49.0
 WORKDIR /ui
 COPY scripts/live_ui_browser.py live_ui_browser.py

@@ -1,19 +1,19 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 
-use crate::codec::{b64url, b64url_decode, sha256};
+use crate::codec::{b64url, sha256};
 use crate::error::{fail, Error};
 use base64::Engine;
 use p256::ecdsa::SigningKey;
 use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey};
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::traits::PublicKeyParts;
-use rsa::{RsaPrivateKey, RsaPublicKey};
+use rsa::RsaPrivateKey;
 use serde_json::{Map, Value};
 use sha2::{Sha256, Sha384, Sha512};
-use p256::ecdsa::signature::{Signer as _, Verifier as _};
+use p256::ecdsa::signature::Signer as _;
 use rsa::pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _};
-use signature::{RandomizedSigner, SignatureEncoding, Signer, Verifier};
+use signature::{RandomizedSigner, SignatureEncoding, Signer};
 use x509_parser::prelude::*;
 
 pub const PROOFS: &[&str] = &["mtls", "httpsig", "jwsd"];
@@ -112,29 +112,6 @@ pub fn sign(key: &ClientKey, data: &[u8]) -> Result<Vec<u8>, Error> {
         }
         Secret::Rsa(secret) => sign_rsa(secret, &key.alg, data),
     }
-}
-
-pub fn verify_jwk(jwk: &Map<String, Value>, alg: &str, data: &[u8], signature: &[u8]) -> bool {
-    let kty = jwk.get("kty").and_then(|v| v.as_str()).unwrap_or("");
-    if kty == "RSA" {
-        let Some(n) = jwk.get("n").and_then(|v| v.as_str()).and_then(|s| b64url_decode(s).ok()) else { return false };
-        let Some(e) = jwk.get("e").and_then(|v| v.as_str()).and_then(|s| b64url_decode(s).ok()) else { return false };
-        let Ok(public) = RsaPublicKey::new(rsa::BoxedUint::from_be_slice_vartime(&n), rsa::BoxedUint::from_be_slice_vartime(&e)) else { return false };
-        return verify_rsa(&public, alg, data, signature);
-    }
-    if kty == "EC" && alg == "ES256" && jwk.get("crv").and_then(|v| v.as_str()) == Some("P-256") {
-        let Some(x) = jwk.get("x").and_then(|v| v.as_str()).and_then(|s| b64url_decode(s).ok()) else { return false };
-        let Some(y) = jwk.get("y").and_then(|v| v.as_str()).and_then(|s| b64url_decode(s).ok()) else { return false };
-        let x = pad(&x, 32);
-        let y = pad(&y, 32);
-        let mut sec1 = vec![0x04];
-        sec1.extend_from_slice(&x);
-        sec1.extend_from_slice(&y);
-        let Ok(key) = p256::ecdsa::VerifyingKey::from_sec1_bytes(&sec1) else { return false };
-        let Ok(sig) = p256::ecdsa::Signature::from_slice(signature) else { return false };
-        return key.verify(data, &sig).is_ok();
-    }
-    false
 }
 
 pub fn fingerprint(der: &[u8]) -> String {
@@ -279,15 +256,6 @@ fn pem_blocks(text: &str) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-fn pad(data: &[u8], size: usize) -> Vec<u8> {
-    if data.len() >= size {
-        return data[data.len() - size..].to_vec();
-    }
-    let mut out = vec![0u8; size];
-    out[size - data.len()..].copy_from_slice(data);
-    out
-}
-
 fn sign_rsa(key: &RsaPrivateKey, alg: &str, data: &[u8]) -> Result<Vec<u8>, Error> {
     let mut rng = rand::rng();
     match alg {
@@ -301,30 +269,3 @@ fn sign_rsa(key: &RsaPrivateKey, alg: &str, data: &[u8]) -> Result<Vec<u8>, Erro
     }
 }
 
-fn verify_rsa(key: &RsaPublicKey, alg: &str, data: &[u8], signature: &[u8]) -> bool {
-    match alg {
-        "RS256" => pkcs1_verify::<Sha256>(key, data, signature),
-        "RS384" => pkcs1_verify::<Sha384>(key, data, signature),
-        "RS512" => pkcs1_verify::<Sha512>(key, data, signature),
-        "PS256" => pss_verify::<Sha256>(key, data, signature),
-        "PS384" => pss_verify::<Sha384>(key, data, signature),
-        "PS512" => pss_verify::<Sha512>(key, data, signature),
-        _ => false,
-    }
-}
-
-fn pkcs1_verify<D: sha2::digest::Digest + const_oid::AssociatedOid>(key: &RsaPublicKey, data: &[u8], signature: &[u8]) -> bool
-where
-    rsa::pkcs1v15::VerifyingKey<D>: Verifier<rsa::pkcs1v15::Signature>,
-{
-    let Ok(sig) = rsa::pkcs1v15::Signature::try_from(signature) else { return false };
-    rsa::pkcs1v15::VerifyingKey::<D>::new(key.clone()).verify(data, &sig).is_ok()
-}
-
-fn pss_verify<D: sha2::digest::Digest + const_oid::AssociatedOid>(key: &RsaPublicKey, data: &[u8], signature: &[u8]) -> bool
-where
-    rsa::pss::VerifyingKey<D>: Verifier<rsa::pss::Signature>,
-{
-    let Ok(sig) = rsa::pss::Signature::try_from(signature) else { return false };
-    rsa::pss::VerifyingKey::<D>::new(key.clone()).verify(data, &sig).is_ok()
-}

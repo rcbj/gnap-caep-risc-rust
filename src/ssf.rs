@@ -4,7 +4,7 @@
 use crate::codec::{b64url_decode, obj};
 use crate::error::{fail, Error};
 use crate::http::{self, TlsOpt};
-use crate::keys::verify_jwk;
+use crate::sigalg;
 use crate::urlutil::well_known;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -120,7 +120,7 @@ pub fn verify_compact(token: &str, keys: &[Map<String, Value>]) -> Result<Verifi
     }
     let data = format!("{}.{}", parts[0], parts[1]).into_bytes();
     for jwk in candidates {
-        if verify_jwk(jwk, &alg, &data, &signature) {
+        if sigalg::verify_jwk(jwk, &alg, &data, &signature) {
             return Ok(VerifiedJws { header, payload });
         }
     }
@@ -134,17 +134,21 @@ fn b64_part(value: &str, what: &str) -> Result<Vec<u8>, Error> {
     b64url_decode(value).map_err(|_| fail("signature", format!("the JWS {what} is not base64url")))
 }
 
+/// Every JWS `alg` `verify_compact` accepts, for Security Event Tokens and
+/// ID Token assertions alike: RSA (PKCS#1 v1.5 and PSS), ECDSA on P-256,
+/// P-384, P-521 and secp256k1, EdDSA on Ed25519 and Ed448 (the key's `crv`
+/// decides), ML-DSA, SLH-DSA and the composite ML-DSA algorithms.
+pub const JWS_ALGORITHMS: &[&str] = sigalg::JWS_ASYMMETRIC;
+
 fn alg_kty(alg: &str) -> Option<&'static str> {
-    match alg {
-        "RS256" | "RS384" | "RS512" | "PS256" | "PS384" | "PS512" => Some("RSA"),
-        "ES256" | "ES384" | "ES512" => Some("EC"),
-        "EdDSA" | "Ed25519" => Some("OKP"),
-        _ => None,
+    if !JWS_ALGORITHMS.contains(&alg) {
+        return None;
     }
+    sigalg::key_type(alg)
 }
 
-fn supported_algs() -> &'static str {
-    "RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, ES512, EdDSA, Ed25519"
+fn supported_algs() -> String {
+    sigalg::listed(JWS_ALGORITHMS)
 }
 
 #[derive(Clone, Debug, Default)]

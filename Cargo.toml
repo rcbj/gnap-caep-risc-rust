@@ -15,7 +15,18 @@ categories = ["authentication"]
 [dependencies]
 base64 = "0.23"
 const-oid = "0.10"
+# Signature verification of every algorithm iya-sts signs with (src/sigalg.rs).
+ed25519-dalek = "3"
+# The only Ed448 implementation on the signature 3 / RustCrypto 0.14 generation
+# is a pre-release; pinned exactly so a later pre-release is a deliberate update.
+ed448-goldilocks = { version = "=0.14.0-pre.15", features = ["signing"] }
+k256 = { version = "0.14", features = ["ecdsa"] }
+ml-dsa = "0.1.3"
 p256 = { version = "0.14", features = ["ecdsa", "pem", "getrandom"] }
+p384 = { version = "0.14", features = ["ecdsa"] }
+p521 = { version = "0.14", features = ["ecdsa"] }
+shake = "0.1"
+slh-dsa = "0.2.0"
 pkcs8 = { version = "0.11", features = ["pem"] }
 rand = "0.10"
 rsa = { version = "0.10", features = ["pkcs1v15"] }

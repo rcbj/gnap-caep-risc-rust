@@ -10,6 +10,7 @@ mod keys;
 #[cfg(feature = "pep")]
 pub mod pep;
 mod proof;
+mod sigalg;
 mod ssf;
 mod subject;
 mod urlutil;
@@ -20,7 +21,7 @@ pub use error::{Continuation, Error};
 pub use http::{Answer, TlsOpt};
 pub use keys::{fingerprint, load_client_key, public_key_object, ClientKey};
 pub use proof::interaction_hash;
-pub use ssf::{subject_of, verify_compact, EndFn, ErrorFn, Events, HeaderFn, ReceiverOpt, SignalEvent, SignalsReceiver, TrackedSession, VerifiedJws, GRANT_SESSION_PREFIX};
+pub use ssf::{subject_of, verify_compact, JWS_ALGORITHMS, EndFn, ErrorFn, Events, HeaderFn, ReceiverOpt, SignalEvent, SignalsReceiver, TrackedSession, VerifiedJws, GRANT_SESSION_PREFIX};
 pub use subject::{person_from, IdCheck, Person};
 
 #[cfg(test)]

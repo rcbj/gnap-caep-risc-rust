@@ -63,6 +63,20 @@ The receiver tells the transmitter which people it cares about (SSF 1.0 §8.1.3.
 - **Expired sign-ins:** a tracked sign-in that expires without being untracked keeps its person subscribed until another of their sign-ins ends.
 - **The demo:** it tracks every sign-in, not only the first, by the id its session cookie names.
 
+## Signature algorithms
+
+`verify_compact` checks every Security Event Token and every ID Token assertion. It accepts exactly the algorithms in `JWS_ALGORITHMS`, which are all the asymmetric algorithms iya-sts signs with:
+
+- **RSA:** `RS256`, `RS384`, `RS512` (PKCS#1 v1.5) and `PS256`, `PS384`, `PS512` (PSS, salt the hash length). Keys under 2048 bits are refused.
+- **ECDSA:** `ES256` (P-256), `ES384` (P-384), `ES512` (P-521) and `ES256K` (secp256k1, RFC 8812). The signature is the fixed-width `r || s`, and the key's `crv` must be the algorithm's curve.
+- **EdDSA** (RFC 8037) on **Ed25519 and Ed448**: the key's `crv` decides the curve. `Ed25519` as an `alg` is accepted too, for an Ed25519 key only.
+- **ML-DSA** (FIPS 204, RFC 9964 `AKP` keys): `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`. **SLH-DSA** (FIPS 205): `SLH-DSA-SHA2-128s`, `SLH-DSA-SHAKE-128s`. Pure, with an empty context. An `AKP` key must carry the token's `alg`.
+- **Composite ML-DSA** (draft-ietf-jose-pq-composite-sigs): `ML-DSA-44-ES256`, `ML-DSA-65-ES256`, `ML-DSA-65-ES384`, `ML-DSA-87-ES384`, `ML-DSA-44-Ed25519`, and from draft -03 `ML-DSA-65-Ed25519` and `ML-DSA-87-Ed448`. Both halves must verify. The ECDSA half takes either draft's encoding: draft -07's `0x04 || x || y` key and DER signature, or draft -03's `x || y` key and `r || s` signature.
+
+`HS256`/`HS384`/`HS512`, `none`, and the RFC 9864 names `Ed448` and `ESP256` are refused: iya-sts uses those names only in COSE. A token's `alg` is used only if it is on that list, and only with a published key of the matching type.
+
+The suite checks this with iya-sts's interoperability vectors (`src/tests/sig_interop/`, `src/tests/sig_interop.rs`). Every valid vector must verify and every altered one must fail. Each algorithm in `JWS_ALGORITHMS` must also have a vector that verifies. The RustCrypto crates do the cryptography: `rsa`, `p256`, `p384`, `p521`, `k256`, `ed25519-dalek`, `ed448-goldilocks`, `ml-dsa` and `slh-dsa`.
+
 ## Credentials
 
 Every credential the library, its demo and its embedded PEP hold, who makes each one, and what it proves. No value of any of them is in this repository, in the demo image, or in a log line. The demo keeps its key material in `demo/generated/`, which `.gitignore` and `.dockerignore` keep out (only the public `tlsCa` chain enters the image).
@@ -102,7 +116,7 @@ The tokens minted from the secret live only while the script runs. The running d
 
 - **`tlsCa`** (demo: `generated/idp-ca.pem`) is the iya-sts TLS listener's CA trust chain, public material. The install script writes it on every run (`GET /tls/server-certificate`, else the handshake) and prints the anchor's SHA-256; the demo image carries it from build time. The library verifies every connection to iya-sts with it: the grant endpoint, discovery and the ID token issuer's JWKS, and the Shared Signals transmitter. The embedded PEP uses it too unless `pep.tlsCa` names another. Each certificate in the file is an anchor; a pinned certificate counts only as the presented leaf, and the host name is always checked. `allowInsecure` does not turn verification off.
 - **What iya-sts verifies:** the client instance key's proof against `gnapKey` (and under PKI, the certificate's chain to the realm's client truststore and its binding to the application); the PEP's assertion and proofs against the key `issue-pep-credential` registered.
-- **What the library verifies:** the ID token assertion against `idTokenIssuer`'s JWKS (issuer, audience, time), and each Security Event Token against the transmitter's JWKS (issuer, audience, `typ`).
+- **What the library verifies:** the ID token assertion against `idTokenIssuer`'s JWKS (issuer, audience, time), and each Security Event Token against the transmitter's JWKS (issuer, audience, `typ`), with any algorithm in [Signature algorithms](#signature-algorithms).
 
 ### Development and product iya-sts
 

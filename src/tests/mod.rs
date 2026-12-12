@@ -8,6 +8,7 @@ mod config;
 mod install_script;
 #[cfg(feature = "pep")]
 mod pep;
+mod sig_interop;
 mod ssf;
 mod stub_realm;
 mod subject;

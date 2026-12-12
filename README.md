@@ -65,17 +65,40 @@ The receiver tells the transmitter which people it cares about (SSF 1.0 §8.1.3.
 
 ## Signature algorithms
 
-`verify_compact` checks every Security Event Token and every ID Token assertion. It accepts exactly the algorithms in `JWS_ALGORITHMS`, which are all the asymmetric algorithms iya-sts signs with:
+`src/sigalg.rs` verifies every signature iya-sts can put on what this library receives: the Security Event Tokens of the Shared Signals stream (`SignalsReceiver`) and the `id_token` assertion in a GNAP subject. Both go through `verify_compact` (`src/ssf.rs`), which accepts exactly the algorithms in `JWS_ALGORITHMS` (`sigalg::JWS_ASYMMETRIC`):
 
-- **RSA:** `RS256`, `RS384`, `RS512` (PKCS#1 v1.5) and `PS256`, `PS384`, `PS512` (PSS, salt the hash length). Keys under 2048 bits are refused.
-- **ECDSA:** `ES256` (P-256), `ES384` (P-384), `ES512` (P-521) and `ES256K` (secp256k1, RFC 8812). The signature is the fixed-width `r || s`, and the key's `crv` must be the algorithm's curve.
-- **EdDSA** (RFC 8037) on **Ed25519 and Ed448**: the key's `crv` decides the curve. `Ed25519` as an `alg` is accepted too, for an Ed25519 key only.
-- **ML-DSA** (FIPS 204, RFC 9964 `AKP` keys): `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`. **SLH-DSA** (FIPS 205): `SLH-DSA-SHA2-128s`, `SLH-DSA-SHAKE-128s`. Pure, with an empty context. An `AKP` key must carry the token's `alg`.
-- **Composite ML-DSA** (draft-ietf-jose-pq-composite-sigs): `ML-DSA-44-ES256`, `ML-DSA-65-ES256`, `ML-DSA-65-ES384`, `ML-DSA-87-ES384`, `ML-DSA-44-Ed25519`, and from draft -03 `ML-DSA-65-Ed25519` and `ML-DSA-87-Ed448`. Both halves must verify. The ECDSA half takes either draft's encoding: draft -07's `0x04 || x || y` key and DER signature, or draft -03's `x || y` key and `r || s` signature.
+| Algorithm | Kind | Verified on | Notes |
+|---|---|---|---|
+| `RS256` | RSA PKCS#1 v1.5, SHA-256 | SETs, ID token assertion | RSA key of 2048 bits or more |
+| `RS384` | RSA PKCS#1 v1.5, SHA-384 | SETs, ID token assertion | RSA key of 2048 bits or more |
+| `RS512` | RSA PKCS#1 v1.5, SHA-512 | SETs, ID token assertion | RSA key of 2048 bits or more |
+| `PS256` | RSA-PSS, SHA-256 | SETs, ID token assertion | RSA key of 2048 bits or more; salt = hash length |
+| `PS384` | RSA-PSS, SHA-384 | SETs, ID token assertion | RSA key of 2048 bits or more; salt = hash length |
+| `PS512` | RSA-PSS, SHA-512 | SETs, ID token assertion | RSA key of 2048 bits or more; salt = hash length |
+| `ES256` | ECDSA P-256, SHA-256 | SETs, ID token assertion | `EC` key, `crv` `P-256`; signature `r \|\| s` |
+| `ES384` | ECDSA P-384, SHA-384 | SETs, ID token assertion | `EC` key, `crv` `P-384`; signature `r \|\| s` |
+| `ES512` | ECDSA P-521, SHA-512 | SETs, ID token assertion | `EC` key, `crv` `P-521`; signature `r \|\| s` |
+| `ES256K` | ECDSA secp256k1, SHA-256 (RFC 8812) | SETs, ID token assertion | `EC` key, `crv` `secp256k1`; signature `r \|\| s` |
+| `EdDSA` | EdDSA (RFC 8037), Ed25519 and Ed448 | SETs, ID token assertion | `OKP` key; the key's `crv` decides, `Ed25519` or `Ed448` |
+| `Ed25519` | EdDSA Ed25519 (RFC 9864) | SETs, ID token assertion | `OKP` key with `crv` `Ed25519` only |
+| `ML-DSA-44` | ML-DSA (FIPS 204), pure, empty context | SETs, ID token assertion | `AKP` key (RFC 9964) whose `alg` is `ML-DSA-44`; registered in RFC 9964 |
+| `ML-DSA-65` | ML-DSA (FIPS 204), pure, empty context | SETs, ID token assertion | `AKP` key whose `alg` is `ML-DSA-65`; registered in RFC 9964 |
+| `ML-DSA-87` | ML-DSA (FIPS 204), pure, empty context | SETs, ID token assertion | `AKP` key whose `alg` is `ML-DSA-87`; registered in RFC 9964 |
+| `SLH-DSA-SHA2-128s` | SLH-DSA (FIPS 205), pure, empty context | SETs, ID token assertion | `AKP` key whose `alg` is `SLH-DSA-SHA2-128s`; JOSE post-quantum draft name |
+| `SLH-DSA-SHAKE-128s` | SLH-DSA (FIPS 205), pure, empty context | SETs, ID token assertion | `AKP` key whose `alg` is `SLH-DSA-SHAKE-128s`; JOSE post-quantum draft name |
+| `ML-DSA-44-ES256` | Composite ML-DSA-44 + ECDSA P-256 | SETs, ID token assertion | `AKP` key; draft-ietf-jose-pq-composite-sigs -03 and -07 name |
+| `ML-DSA-65-ES256` | Composite ML-DSA-65 + ECDSA P-256 | SETs, ID token assertion | `AKP` key; -03 and -07 name |
+| `ML-DSA-65-ES384` | Composite ML-DSA-65 + ECDSA P-384 | SETs, ID token assertion | `AKP` key; -07 name |
+| `ML-DSA-87-ES384` | Composite ML-DSA-87 + ECDSA P-384 | SETs, ID token assertion | `AKP` key; -03 and -07 name |
+| `ML-DSA-44-Ed25519` | Composite ML-DSA-44 + Ed25519 | SETs, ID token assertion | `AKP` key; -03 and -07 name |
+| `ML-DSA-65-Ed25519` | Composite ML-DSA-65 + Ed25519 | SETs, ID token assertion | `AKP` key; -03 name (dropped in -07) |
+| `ML-DSA-87-Ed448` | Composite ML-DSA-87 + Ed448 | SETs, ID token assertion | `AKP` key; -03 name (dropped in -07) |
 
-`HS256`/`HS384`/`HS512`, `none`, and the RFC 9864 names `Ed448` and `ESP256` are refused: iya-sts uses those names only in COSE. A token's `alg` is used only if it is on that list, and only with a published key of the matching type.
-
-The suite checks this with iya-sts's interoperability vectors (`src/tests/sig_interop/`, `src/tests/sig_interop.rs`). Every valid vector must verify and every altered one must fail. Each algorithm in `JWS_ALGORITHMS` must also have a vector that verifies. The RustCrypto crates do the cryptography: `rsa`, `p256`, `p384`, `p521`, `k256`, `ed25519-dalek`, `ed448-goldilocks`, `ml-dsa` and `slh-dsa`.
+- **Composites** (draft-ietf-jose-pq-composite-sigs): both halves must verify, over `M' = Prefix || Label || 0x00 || PH(M)`. The ECDSA composites read both drafts' encodings: -07's `0x04 || x || y` key and DER signature, and -03's `x || y` key and `r || s` signature. `ML-DSA-65-Ed25519` and `ML-DSA-87-Ed448` are -03 names. Only `ML-DSA-44`, `ML-DSA-65` and `ML-DSA-87` are registered JOSE names (RFC 9964); the SLH-DSA and composite names are draft names.
+- **Keys:** chosen by the header's `kid`; with no `kid`, every published key that fits is tried. A key must fit the algorithm: its `kty`, an `EC` key's `crv`, an `OKP` key's `crv`, an `AKP` key's `alg`, and a key's own `alg` and `use`, when present, must agree. RSA keys under 2048 bits (`RSA_MIN_BITS`) are refused. ECDSA accepts a low or a high `s`, as plain ECDSA does. The SET receiver fetches the JWKS once more when no key fits or none verifies.
+- **Refused:** `none`, `HS256`/`HS384`/`HS512`, the RFC 9864 names `Ed448` and `ESP256` (iya-sts uses those only in COSE) and every other name not in the table, and a header with `crit`.
+- **Runtime:** the RustCrypto crates, all MIT OR Apache-2.0: `rsa` 0.10, `p256`/`p384`/`p521`/`k256` 0.14, `ml-dsa` 0.1.3, `slh-dsa` 0.2.0, `shake` 0.1 (the SHAKE256 pre-hash of `ML-DSA-87-Ed448`) and `ed448-goldilocks` pinned `=0.14.0-pre.15` (a pre-release, but the only Ed448 crate on the `signature` 3 generation); Ed25519 is `ed25519-dalek` 3 (BSD-3-Clause). Rust edition 2021; the test image is `rust:1-bookworm`.
+- **Interop:** `src/tests/sig_interop.rs` runs every vector in `src/tests/sig_interop/` (made by iya-sts's own signer) through `verify_compact`: every valid one verifies, every invalid one is refused, and `every_listed_algorithm_has_a_vector_that_verifies` fails if an algorithm in `JWS_ALGORITHMS` has no passing vector (`Ed25519` as an `alg` is signed in the test, because iya-sts never emits it).
 
 ## Credentials
 

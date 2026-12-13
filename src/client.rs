@@ -6,7 +6,7 @@ use crate::config::{read_file, resolve, Config};
 use crate::error::{fail, Continuation, Error};
 use crate::http::{self, Answer, TlsOpt};
 use crate::keys::public_key_object;
-use crate::proof::{detached_jws, interaction_hash, sign_request};
+use crate::proof::{attached_jws, detached_jws, interaction_hash_with, sign_request};
 use crate::subject::{person_from, IdCheck, Person};
 use crate::urlutil::{href, is_loopback, origin, well_known};
 use rand::Rng;
@@ -493,7 +493,7 @@ impl Client {
             if use_allow && allowed.map(|ids| !ids.iter().any(|id| id == &item.id)).unwrap_or(true) {
                 continue;
             }
-            let expected = interaction_hash(&item.client_nonce, &item.server_nonce, interact_ref, &item.grant_endpoint);
+            let expected = interaction_hash_with(&self.config.hash_method, &item.client_nonce, &item.server_nonce, interact_ref, &item.grant_endpoint)?;
             if !timing_eq(digest, &expected) {
                 continue;
             }
@@ -580,6 +580,19 @@ impl Client {
             None => None,
         };
         let mut extra = HashMap::new();
+        if self.config.key.proof == "jws" {
+            if let Some(json) = &text {
+                // The body is the signed request itself (`application/jose`).
+                let signed = attached_jws(&self.config.key, method, url, json, token)?;
+                extra.insert("content-type".into(), "application/jose".into());
+                extra.insert("accept".into(), "application/json".into());
+                if let Some(token) = token.filter(|t| !t.is_empty()) {
+                    extra.insert("authorization".into(), format!("GNAP {token}"));
+                }
+                let pairs: Vec<(String, String)> = extra.into_iter().collect();
+                return self.read(http::send(url, method, &pairs, Some(&signed), &self.tls(), "protocol")?);
+            }
+        }
         if text.is_some() {
             extra.insert("content-type".into(), "application/json".into());
         }
@@ -600,7 +613,7 @@ impl Client {
             for (key, value) in sign_request(&self.config.key, method, url, &headers, body)? {
                 headers.insert(key, value);
             }
-        } else if self.config.key.proof == "jwsd" {
+        } else if self.config.key.proof == "jwsd" || self.config.key.proof == "jws" {
             headers.insert("detached-jws".into(), detached_jws(&self.config.key, method, url, body, token)?);
         }
         Ok(headers)

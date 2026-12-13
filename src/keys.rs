@@ -1,41 +1,60 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 
-use crate::codec::{b64url, sha256};
+//! The GNAP client key (RFC 9635 section 7.1). The key and the signing are
+//! `src/sigsign.rs`'s: every algorithm iya-sts accepts. The algorithm comes
+//! from the key (`SigningKey::default_alg`: RS256 for RSA, the EC curve's,
+//! EdDSA, the AKP key's) unless `keyAlg` names another one that fits it.
+
+use crate::codec::sha256;
 use crate::error::{fail, Error};
-use base64::Engine;
-use p256::ecdsa::SigningKey;
-use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey};
-use rsa::pkcs1::DecodeRsaPrivateKey;
-use rsa::traits::PublicKeyParts;
-use rsa::RsaPrivateKey;
+use crate::sigsign::{jwk_thumbprint, SigningKey};
 use serde_json::{Map, Value};
-use sha2::{Sha256, Sha384, Sha512};
-use p256::ecdsa::signature::Signer as _;
-use rsa::pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _};
-use signature::{RandomizedSigner, SignatureEncoding, Signer};
 use x509_parser::prelude::*;
 
-pub const PROOFS: &[&str] = &["mtls", "httpsig", "jwsd"];
+/// The key proof methods (RFC 9635 section 7.3) this client signs.
+pub const PROOFS: &[&str] = &["mtls", "httpsig", "jwsd", "jws"];
 
-enum Secret {
-    Ec(SigningKey),
-    Rsa(RsaPrivateKey),
-}
+/// Post-quantum GNAP key proofs are refused by iya-sts until this issue is
+/// fixed (sig-interop-vectors OUTBOUND_SPEC.md, D2).
+pub const GNAP_PQ_PENDING: &str = "rcbj/iya-sts#2709";
 
 pub struct ClientKey {
     pub proof: String,
     pub alg: String,
     pub kid: String,
+    /// The public JWK (`kid` and `alg` included).
     pub jwk: Map<String, Value>,
     pub cert_pem: String,
     pub chain_pem: String,
-    secret: Secret,
+    secret: SigningKey,
 }
 
+/// The client key with the key's own algorithm.
 pub fn load_client_key(private_pem: &str, certificate_pem: &str, proof: &str) -> Result<ClientKey, Error> {
-    let secret = parse_private(private_pem)?;
-    let jwk = public_jwk(&secret)?;
+    load_client_key_with(private_pem, certificate_pem, proof, "")
+}
+
+/// The client key. `private_key` is PEM (PKCS#8, SEC 1 or PKCS#1) or a
+/// private JWK; `alg` empty means the key's own algorithm, else it must fit
+/// the key. A JWK's `kid` is kept; otherwise the `kid` is the key's RFC 7638
+/// thumbprint.
+pub fn load_client_key_with(private_key: &str, certificate_pem: &str, proof: &str, alg: &str) -> Result<ClientKey, Error> {
+    let secret = SigningKey::from_text(private_key).map_err(|err| fail("config", format!("the private key could not be read: {err}")))?;
+    let alg = if alg.is_empty() {
+        secret.default_alg().to_string()
+    } else {
+        secret.check_alg(alg).map_err(|err| fail("config", format!("keyAlg: {err}")))?;
+        alg.to_string()
+    };
+    let mut jwk = secret.public_jwk();
+    let named_kid = serde_json::from_str::<Value>(private_key.trim())
+        .ok()
+        .and_then(|v| v.get("kid").and_then(Value::as_str).map(str::to_string))
+        .filter(|k| !k.is_empty());
+    let kid = named_kid.unwrap_or_else(|| jwk_thumbprint(&jwk));
+    jwk.insert("alg".into(), Value::String(alg.clone()));
+    jwk.insert("kid".into(), Value::String(kid.clone()));
     let cert_der = if certificate_pem.trim().is_empty() {
         None
     } else {
@@ -53,8 +72,10 @@ pub fn load_client_key(private_pem: &str, certificate_pem: &str, proof: &str) ->
     if chosen == "mtls" && cert_der.is_none() {
         return Err(fail("config", "keyProof \"mtls\" needs certificate"));
     }
-    let alg = jwk.get("alg").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let kid = jwk.get("kid").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if chosen == "mtls" && !matches!(alg.as_str(), "RS256" | "ES256" | "ES384") && !(alg == "EdDSA" && !secret.is_ed448()) {
+        // rustls (ring) signs the TLS handshake with RSA, P-256, P-384 or Ed25519 only.
+        return Err(fail("config", format!("keyProof \"mtls\" needs an RSA, P-256, P-384 or Ed25519 key, not {}", secret.describe())));
+    }
     if chosen == "mtls" {
         let blocks = cert_blocks(certificate_pem);
         let leaf = blocks.first().cloned().unwrap_or_else(|| certificate_pem.to_string());
@@ -90,131 +111,60 @@ pub fn public_key_object(key: &ClientKey) -> Result<Value, Error> {
         doc.insert("cert".into(), Value::String(key.cert_pem.trim().to_string()));
         return Ok(Value::Object(doc));
     }
-    let mut jwk = Map::new();
-    for name in ["kty", "crv", "x", "y", "n", "e"] {
-        if let Some(value) = key.jwk.get(name) {
-            jwk.insert(name.into(), value.clone());
-        }
-    }
-    jwk.insert("alg".into(), Value::String(key.alg.clone()));
-    jwk.insert("kid".into(), Value::String(key.kid.clone()));
     let mut doc = Map::new();
     doc.insert("proof".into(), Value::String(key.proof.clone()));
-    doc.insert("jwk".into(), Value::Object(jwk));
+    doc.insert("jwk".into(), Value::Object(key.jwk.clone()));
     Ok(Value::Object(doc))
 }
 
+/// The signature over `data` in the key's algorithm, in the JWS encoding
+/// (ECDSA `r || s`, ML-DSA/SLH-DSA raw, composites as SPEC.md section 1.7),
+/// which RFC 9421 uses too.
 pub fn sign(key: &ClientKey, data: &[u8]) -> Result<Vec<u8>, Error> {
-    match &key.secret {
-        Secret::Ec(secret) => {
-            let sig: p256::ecdsa::Signature = secret.sign(data);
-            Ok(sig.to_bytes().to_vec())
-        }
-        Secret::Rsa(secret) => sign_rsa(secret, &key.alg, data),
-    }
+    key.secret.sign(&key.alg, data).map_err(|err| fail("config", err))
 }
 
 pub fn fingerprint(der: &[u8]) -> String {
     sha256(der).iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":")
 }
 
-pub fn thumb(jwk: &Map<String, Value>) -> Result<String, Error> {
-    let kty = jwk.get("kty").and_then(|v| v.as_str()).unwrap_or("");
-    let raw = match kty {
-        "EC" => format!(
-            "{{\"crv\":\"{}\",\"kty\":\"EC\",\"x\":\"{}\",\"y\":\"{}\"}}",
-            field(jwk, "crv")?,
-            field(jwk, "x")?,
-            field(jwk, "y")?
-        ),
-        "RSA" => format!("{{\"e\":\"{}\",\"kty\":\"RSA\",\"n\":\"{}\"}}", field(jwk, "e")?, field(jwk, "n")?),
-        "OKP" => format!(
-            "{{\"crv\":\"{}\",\"kty\":\"OKP\",\"x\":\"{}\"}}",
-            field(jwk, "crv")?,
-            field(jwk, "x")?
-        ),
-        _ => return Err(fail("config", format!("a {kty} key is not a GNAP client key this library loads"))),
-    };
-    Ok(b64url(&sha256(raw.as_bytes())))
-}
-
 impl ClientKey {
+    /// The private key as PKCS#8 PEM (the mutual-TLS client key).
     pub fn private_pem(&self) -> Result<String, Error> {
-        match &self.secret {
-            Secret::Ec(key) => key
-                .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
-                .map(|pem| pem.to_string())
-                .map_err(|err| fail("config", err.to_string())),
-            Secret::Rsa(key) => key
-                .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
-                .map(|pem| pem.to_string())
-                .map_err(|err| fail("config", err.to_string())),
-        }
+        Ok(self.secret.to_pkcs8_pem())
+    }
+
+    /// The signing key.
+    pub fn signing_key(&self) -> &SigningKey {
+        &self.secret
+    }
+
+    /// Whether iya-sts can verify this key's proofs yet: post-quantum GNAP
+    /// key proofs are pending rcbj/iya-sts#2709.
+    pub fn post_quantum(&self) -> bool {
+        self.alg.starts_with("ML-DSA") || self.alg.starts_with("SLH-DSA")
     }
 }
 
-fn field(jwk: &Map<String, Value>, name: &str) -> Result<String, Error> {
-    jwk.get(name).and_then(|v| v.as_str()).map(|s| s.to_string()).ok_or_else(|| fail("config", format!("the key has no {name}")))
-}
-
-fn public_jwk(secret: &Secret) -> Result<Map<String, Value>, Error> {
-    let mut jwk = Map::new();
-    match secret {
-        Secret::Ec(key) => {
-            let point = key.verifying_key().to_sec1_point(false);
-            jwk.insert("kty".into(), Value::String("EC".into()));
-            jwk.insert("crv".into(), Value::String("P-256".into()));
-            jwk.insert("x".into(), Value::String(b64url(point.x().unwrap())));
-            jwk.insert("y".into(), Value::String(b64url(point.y().unwrap())));
-            jwk.insert("alg".into(), Value::String("ES256".into()));
-        }
-        Secret::Rsa(key) => {
-            jwk.insert("kty".into(), Value::String("RSA".into()));
-            jwk.insert("n".into(), Value::String(b64url(&key.n().to_be_bytes_trimmed_vartime())));
-            jwk.insert("e".into(), Value::String(b64url(&key.e().to_be_bytes_trimmed_vartime())));
-            jwk.insert("alg".into(), Value::String("RS256".into()));
-        }
-    }
-    let kid = thumb(&jwk)?;
-    jwk.insert("kid".into(), Value::String(kid));
-    Ok(jwk)
-}
-
-fn parse_private(text: &str) -> Result<Secret, Error> {
-    let mut last = "no PEM key".to_string();
-    for (label, der) in pem_blocks(text) {
-        let result = match label.as_str() {
-            "PRIVATE KEY" => SigningKey::from_pkcs8_der(&der).map(Secret::Ec).or_else(|_| RsaPrivateKey::from_pkcs8_der(&der).map(Secret::Rsa)).map_err(|err| err.to_string()),
-            "EC PRIVATE KEY" => p256::SecretKey::from_sec1_der(&der).map(|k| Secret::Ec(SigningKey::from(k))).map_err(|err| err.to_string()),
-            "RSA PRIVATE KEY" => RsaPrivateKey::from_pkcs1_der(&der).map(Secret::Rsa).map_err(|err| err.to_string()),
-            _ => continue,
-        };
-        match result {
-            Ok(secret) => return Ok(secret),
-            Err(err) => last = err,
-        }
-    }
-    Err(fail("config", format!("the private key could not be read: {last}")))
-}
-
-fn same_public(secret: &Secret, cert_der: &[u8]) -> Result<bool, Error> {
+fn same_public(secret: &SigningKey, cert_der: &[u8]) -> Result<bool, Error> {
     let (_, cert) = X509Certificate::from_der(cert_der).map_err(|err| fail("config", format!("the certificate could not be read: {err}")))?;
-    let public = cert.public_key().parsed().map_err(|err| fail("config", format!("the certificate could not be read: {err}")))?;
-    Ok(match (secret, public) {
-        (Secret::Ec(key), x509_parser::public_key::PublicKey::EC(point)) => {
-            let ours = key.verifying_key().to_sec1_point(false);
-            point.data() == ours.as_bytes()
-        }
-        (Secret::Rsa(key), x509_parser::public_key::PublicKey::RSA(rsa_key)) => {
-            rsa::BoxedUint::from_be_slice_vartime(rsa_key.modulus).to_be_bytes_trimmed_vartime() == key.n().to_be_bytes_trimmed_vartime()
-                && rsa::BoxedUint::from_be_slice_vartime(rsa_key.exponent).to_be_bytes_trimmed_vartime() == key.e().to_be_bytes_trimmed_vartime()
-        }
-        _ => false,
-    })
+    let spki = cert.public_key();
+    if let SigningKey::Rsa(key) = secret {
+        use rsa::traits::PublicKeyParts;
+        let public = spki.parsed().map_err(|err| fail("config", format!("the certificate could not be read: {err}")))?;
+        return Ok(match public {
+            x509_parser::public_key::PublicKey::RSA(rsa_key) => {
+                rsa::BoxedUint::from_be_slice_vartime(rsa_key.modulus).to_be_bytes_trimmed_vartime() == key.n().to_be_bytes_trimmed_vartime()
+                    && rsa::BoxedUint::from_be_slice_vartime(rsa_key.exponent).to_be_bytes_trimmed_vartime() == key.e().to_be_bytes_trimmed_vartime()
+            }
+            _ => false,
+        });
+    }
+    Ok(spki.subject_public_key.data.as_ref() == secret.public_bytes().as_slice())
 }
 
 fn first_cert_der(text: &str) -> Result<Vec<u8>, Error> {
-    pem_blocks(text)
+    crate::sigsign::pem_blocks(text)
         .into_iter()
         .find(|(label, _)| label == "CERTIFICATE")
         .map(|(_, der)| der)
@@ -236,36 +186,3 @@ pub(crate) fn cert_blocks(text: &str) -> Vec<String> {
     }
     out
 }
-
-fn pem_blocks(text: &str) -> Vec<(String, Vec<u8>)> {
-    let mut out = Vec::new();
-    let mut rest = text;
-    while let Some(start) = rest.find("-----BEGIN ") {
-        let after = &rest[start + "-----BEGIN ".len()..];
-        let Some(end_label) = after.find("-----") else { break };
-        let label = after[..end_label].to_string();
-        let body = &after[end_label + 5..];
-        let marker = format!("-----END {label}-----");
-        let Some(stop) = body.find(&marker) else { break };
-        let b64: String = body[..stop].chars().filter(|c| !c.is_whitespace()).collect();
-        if let Ok(der) = base64::engine::general_purpose::STANDARD.decode(b64) {
-            out.push((label, der));
-        }
-        rest = &body[stop + marker.len()..];
-    }
-    out
-}
-
-fn sign_rsa(key: &RsaPrivateKey, alg: &str, data: &[u8]) -> Result<Vec<u8>, Error> {
-    let mut rng = rand::rng();
-    match alg {
-        "RS256" => Ok(Signer::<rsa::pkcs1v15::Signature>::sign(&rsa::pkcs1v15::SigningKey::<Sha256>::new(key.clone()), data).to_vec()),
-        "RS384" => Ok(Signer::<rsa::pkcs1v15::Signature>::sign(&rsa::pkcs1v15::SigningKey::<Sha384>::new(key.clone()), data).to_vec()),
-        "RS512" => Ok(Signer::<rsa::pkcs1v15::Signature>::sign(&rsa::pkcs1v15::SigningKey::<Sha512>::new(key.clone()), data).to_vec()),
-        "PS256" => Ok(RandomizedSigner::<rsa::pss::Signature>::sign_with_rng(&rsa::pss::SigningKey::<Sha256>::new(key.clone()), &mut rng, data).to_vec()),
-        "PS384" => Ok(RandomizedSigner::<rsa::pss::Signature>::sign_with_rng(&rsa::pss::SigningKey::<Sha384>::new(key.clone()), &mut rng, data).to_vec()),
-        "PS512" => Ok(RandomizedSigner::<rsa::pss::Signature>::sign_with_rng(&rsa::pss::SigningKey::<Sha512>::new(key.clone()), &mut rng, data).to_vec()),
-        _ => Err(fail("config", "a key of this type is not a GNAP client key this library loads")),
-    }
-}
-

@@ -79,9 +79,11 @@ README.md's `## Credentials` (the same headings in all four Rust libraries) list
 
 #76: the same README section's `### Signed by the library` table and the `## Encryption algorithms` section say exactly what the library signs (the GNAP proofs from `src/proof.rs` `sign_request` / `detached_jws` with `src/keys.rs` `sign`; `mtls` through rustls in `src/http.rs`; the PEP's assertion and DPoP proofs in `iya-pep` under the `pep` feature) and that it encrypts nothing. Read them from the code and change them with it: a new key type, proof or `alg` option in `src/keys.rs` or `src/proof.rs` changes that table.
 
+#78: the client key is `src/sigsign.rs`'s `SigningKey` (shared word for word with oidc-caep-risc-rust and saml2-sp-rust: change them together), so `httpsig`, `jwsd` and the new `jws` proof sign with every algorithm iya-sts accepts (`SIGNING_ALGORITHMS`, classical and post-quantum). The algorithm is the key's (`default_alg`; ES256 for the demo's P-256 key, RS256 for RSA) or `keyAlg`, checked against the key. This fixed the unreachable PS*/RS384/RS512 branches, the missing RSA minimum (2048), the curve named by size (now the OID), and X25519/X448 keys loading as signing keys; `hashMethod` now drives `interaction_hash_with` (sha-256 only). iya-sts refuses post-quantum GNAP proofs until rcbj/iya-sts#2709 (`GNAP_PQ_PENDING`, `ClientKey::post_quantum`): keep ES256 the default. `src/tests/outbound.rs` signs and verifies every algorithm and, with `OUTBOUND_ARTIFACTS=<dir>`, writes the proofs for sig-interop-vectors' harness (`outbound/tools/sts-verify.mjs`, image `iya-sts:outbound-5a5d6aa`; the PQ ones carry `known_defect`). mtls takes RSA, P-256, P-384 or Ed25519 only (rustls/ring).
+
 ## Layout
 
-- `src` the client, key proofs (mtls, httpsig, jwsd), and one poll stream
+- `src` the client, key proofs (mtls, httpsig, jwsd, jws), and one poll stream
 - `src/tests` config, subject, client, the Shared Signals receiver, the install script's attribute and policy steps, and (feature `pep`) the embedded PEP
 - `src/pep.rs` the embedded iya-sts PEP (feature `pep`)
 - `src/bin/demo.rs` the HTTP demo; `demo/gnap.json` the sample configuration

@@ -65,6 +65,8 @@ The receiver tells the transmitter which people it cares about (SSF 1.0 §8.1.3.
 
 ## Signature algorithms
 
+### Verified
+
 `src/sigalg.rs` verifies every signature iya-sts can put on what this library receives: the Security Event Tokens of the Shared Signals stream (`SignalsReceiver`) and the `id_token` assertion in a GNAP subject. Both go through `verify_compact` (`src/ssf.rs`), which accepts exactly the algorithms in `JWS_ALGORITHMS` (`sigalg::JWS_ASYMMETRIC`):
 
 | Algorithm | Kind | Verified on | Notes |
@@ -99,6 +101,26 @@ The receiver tells the transmitter which people it cares about (SSF 1.0 §8.1.3.
 - **Refused:** `none`, `HS256`/`HS384`/`HS512`, the RFC 9864 names `Ed448` and `ESP256` (iya-sts uses those only in COSE) and every other name not in the table, and a header with `crit`.
 - **Runtime:** the RustCrypto crates, all MIT OR Apache-2.0: `rsa` 0.10, `p256`/`p384`/`p521`/`k256` 0.14, `ml-dsa` 0.1.3, `slh-dsa` 0.2.0, `shake` 0.1 (the SHAKE256 pre-hash of `ML-DSA-87-Ed448`) and `ed448-goldilocks` pinned `=0.14.0-pre.15` (a pre-release, but the only Ed448 crate on the `signature` 3 generation); Ed25519 is `ed25519-dalek` 3 (BSD-3-Clause). Rust edition 2021. The minimum supported Rust version is 1.88 (`rust-version` in `Cargo.toml`): `sha2` 0.11 and the `icu_*` 2.4 crates under `url` need it. The test image is `rust:1-bookworm`.
 - **Interop:** `src/tests/sig_interop.rs` runs every vector in `src/tests/sig_interop/` (made by iya-sts's own signer) through `verify_compact`: every valid one verifies, every invalid one is refused, and `every_listed_algorithm_has_a_vector_that_verifies` fails if an algorithm in `JWS_ALGORITHMS` has no passing vector (`Ed25519` as an `alg` is signed in the test, because iya-sts never emits it).
+
+### Signed by the library
+
+Read from the code. The library holds one key of its own, the GNAP client instance key (`privateKey`, with `certificate` for `mtls`), and signs every GNAP request with it; with the `pep` Cargo feature it also runs the embedded PEP, which holds a second key. Nothing else is signed: the library makes no client assertion, request object or DPoP proof for GNAP.
+
+| What is signed | Algorithms offered | Default | Key types / sizes | How it is chosen (config option) |
+|---|---|---|---|---|
+| GNAP request proof `httpsig`: HTTP Message Signatures (RFC 9421), headers `Signature-Input` and `Signature` with label `sig1` | `ES256` (ECDSA P-256 / SHA-256, raw `r \|\| s`, the RFC 9421 `ecdsa-p256-sha256` construction) or `RS256` (RSASSA-PKCS1-v1_5 / SHA-256, `rsa-v1_5-sha256`) | `ES256` for an EC key, `RS256` for an RSA key | EC P-256 only; RSA (no minimum size is checked by the library) | `keyProof: "httpsig"` (the default when no `certificate` is given). The algorithm follows the key: no `alg` parameter is sent; the key's public JWK, with that `alg`, is what iya-sts registered as `gnapKey`. Covered components, in order: `"@method"`, `"@target-uri"`, `"content-digest"` when the request has a non-empty body (the library adds `Content-Digest: sha-256=:…:`, RFC 9530), and `"authorization"` when the request carries one (`GNAP <token>`). Parameters: `created`, `nonce` (16 random bytes, base64url), `keyid` (the key's RFC 7638 thumbprint) and `tag="gnap"`; no `expires` and no `alg` |
+| GNAP request proof `jwsd`: detached JWS (RFC 9635 §7.3.3), header `Detached-JWS` | `ES256` or `RS256`, as above | As above | As above | `keyProof: "jwsd"`. Protected header: `alg`, `kid`, `typ` `gnap-binding-jwsd`, `htm`, `uri`, `created`, and `ath` (base64url SHA-256 of the access token) when a token is sent. The payload is base64url(SHA-256(body)), empty for a request without a body |
+| GNAP request proof `mtls`: the TLS client certificate (RFC 9635 §7.3.1) | The TLS handshake's CertificateVerify, signed by rustls (`ring` provider, TLS 1.2 and 1.3) with the scheme the server and the key allow: `ecdsa_secp256r1_sha256` for P-256; `rsa_pss_rsae_sha256/384/512` (and, on TLS 1.2, `rsa_pkcs1_sha256/384/512`) for RSA | Negotiated | EC P-256 or RSA; the certificate must be the private key's public half | `keyProof: "mtls"` (the default when `certificate` is given) |
+| Embedded PEP (`pep` or `local` Cargo feature; the `iya-pep` crate 0.1.x): the RFC 7523 JWT assertion at `/oauth2/token` (`typ` `JWT`) and the DPoP proof (RFC 9449, `typ` `dpop+jwt`, with `ath`) of each call | `ES256` or `RS256` | `ES256` for an EC key, `RS256` for an RSA key | EC P-256, or RSA of 2048 bits or more | `pep.assertionKey`; the algorithm follows the key. The library refuses a PEP key that is the client instance key. Without the feature there is no PEP and no such signature |
+
+- **Keys the library loads** (`load_client_key` in `src/keys.rs`): PEM `PRIVATE KEY` (PKCS #8, P-256 or RSA), `EC PRIVATE KEY` (SEC 1, P-256) or `RSA PRIVATE KEY` (PKCS #1). P-384, P-521, Ed25519, Ed448 and post-quantum keys are not loaded, so the library cannot sign with `ES384`, `ES512`, `EdDSA` or ML-DSA. `sign_rsa` has `PS256`/`PS384`/`PS512` and `RS384`/`RS512` branches, but the key's `alg` is always `RS256` and no option changes it.
+- **Hardware keys:** none; the key is a PEM in a file, an environment variable or the configuration.
+
+## Encryption algorithms
+
+This library performs no encryption or decryption: GNAP and the Shared Signals stream carry no JWE here, and no key is encrypted or unwrapped by the library (the install script, not the library, decrypts a realm-issued client key with `openssl`). TLS is rustls with the `ring` provider (TLS 1.2 and 1.3), the platform's transport, not a choice this section documents.
+
+**Other cryptography:** the interaction finish hash (RFC 9635 §4.2.3, `sha-256`: base64url SHA-256 of client nonce, server nonce, `interact_ref` and grant endpoint, compared in constant time, each accepted hash recorded once); `Content-Digest` `sha-256`; the `jwsd` `ath` (SHA-256); JWK thumbprints (RFC 7638, SHA-256) as `kid` and to keep the PEP key apart from the client key; SHA-256 certificate fingerprints (`fingerprint`); client nonces (24 bytes) and HTTP signature nonces (16 bytes) from `rand::rng()`, a CSPRNG seeded from the operating system. The library keeps no session cookie: the demo's cookies are the demo's.
 
 ## Credentials
 

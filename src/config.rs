@@ -3,7 +3,7 @@
 
 use crate::codec::{as_bool, as_f64, as_str};
 use crate::error::{fail, Error};
-use crate::keys::{load_client_key, ClientKey, PROOFS};
+use crate::keys::{load_client_key_with, ClientKey, PROOFS};
 use crate::urlutil::{href, is_loopback, origin};
 use serde_json::{Map, Value};
 use std::fs;
@@ -87,7 +87,17 @@ pub fn resolve(raw: &Value, base_dir: &Path) -> Result<Config, Error> {
         Some(value) if !value.is_empty() => Some(key_value(value, base_dir, "the certificate")?),
         _ => None,
     };
-    let key = load_client_key(&private_key, certificate.as_deref().unwrap_or(""), &proof)?;
+    let key_alg = match doc.get("keyAlg") {
+        None | Some(Value::Null) => String::new(),
+        Some(value) => {
+            let alg = as_str(value).ok_or_else(|| fail("config", "keyAlg must be a string"))?.trim().to_string();
+            if !alg.is_empty() && !crate::sigsign::SIGNING_ALGORITHMS.contains(&alg.as_str()) {
+                return Err(fail("config", format!("keyAlg must be one of {}, not {alg}", crate::sigsign::SIGNING_ALGORITHMS.join(", "))));
+            }
+            alg
+        }
+    };
+    let key = load_client_key_with(&private_key, certificate.as_deref().unwrap_or(""), &proof, &key_alg)?;
     if key.proof == "mtls" && !grant_endpoint.starts_with("https://") {
         return Err(fail("config", "mutual TLS needs an https grant endpoint"));
     }
@@ -193,7 +203,7 @@ pub fn resolve(raw: &Value, base_dir: &Path) -> Result<Config, Error> {
         finish_uri,
         finish_method,
         interaction_start: interaction,
-        hash_method: "sha-256".into(),
+        hash_method: hash.to_string(),
         require_bound_tokens: doc.get("requireBoundTokens").and_then(as_bool) != Some(false),
         use_instance_id: doc.get("useInstanceId").and_then(as_bool) != Some(false),
         tls_ca,
@@ -244,7 +254,7 @@ fn check_url(value: &str, name: &str, allow_http: bool) -> Result<String, Error>
 }
 
 fn key_value(raw: &str, base_dir: &Path, what: &str) -> Result<String, Error> {
-    if raw.starts_with("env:") || raw.starts_with("file:") || raw.contains("-----BEGIN") {
+    if raw.starts_with("env:") || raw.starts_with("file:") || raw.contains("-----BEGIN") || raw.trim_start().starts_with('{') {
         secret(raw, base_dir, what)
     } else {
         read_path(raw, base_dir, what)

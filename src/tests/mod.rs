@@ -6,8 +6,10 @@ mod authzen;
 mod client;
 mod config;
 mod install_script;
+mod outbound;
 #[cfg(feature = "pep")]
 mod pep;
+mod sig_interop;
 mod ssf;
 mod stub_realm;
 mod subject;

@@ -750,7 +750,8 @@ fn a_401_goes_to_on_unauthorized_and_the_poll_succeeds_with_a_new_grant() {
     assert_eq!(told[0].0, "POST");
     assert!(told[0].1.contains("/ssf/poll/"), "{told:?}");
     assert_eq!(*cache.issued.lock().unwrap(), 2);
-    assert_eq!(state.lock().unwrap().polls, polls_before + 2, "the refused poll, then the one with the new grant");
+    // The stub counts a poll only once its Authorization passed, so the refused one is not counted.
+    assert_eq!(state.lock().unwrap().polls, polls_before + 1, "one poll answered, with the new grant");
     assert_eq!(state.lock().unwrap().authorization, "GNAP grant-2");
     assert_eq!(ended.lock().unwrap().clone(), vec![vec!["L-a1".to_string()]]);
     receiver.poll_once().unwrap();

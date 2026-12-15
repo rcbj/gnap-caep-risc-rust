@@ -16,6 +16,13 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// The demo's cookie names, unique to this repository: browsers do not
+/// separate cookies by port, so two demos on one host under generic names
+/// (`gsid`, `gpending`) overwrote each other's sign-in (#86).
+const SESSION_COOKIE: &str = "gnap_caep_risc_rust_sid";
+/// The pending grant, sealed, for `/callback` only.
+const PENDING_COOKIE: &str = "gnap_caep_risc_rust_pending";
+
 #[derive(Clone)]
 struct SessionRecord {
     person: Option<Person>,
@@ -27,7 +34,7 @@ struct State {
     client_err: String,
     /// The sign-ins, by their local session id (what the receiver tracks).
     sessions: HashMap<String, SessionRecord>,
-    /// Each browser's ONE sign-in: the browser id its `gsid` cookie names,
+    /// Each browser's ONE sign-in: the browser id its session cookie (`SESSION_COOKIE`) names,
     /// to the local session id it holds now. A browser never has two: the
     /// sign-in that finishes replaces the one it had, and the replaced one
     /// is ended, untracked and revoked.
@@ -526,7 +533,7 @@ impl Demo {
             vec![
                 ("location".into(), "/?another=1".into()),
                 ("cache-control".into(), "no-store".into()),
-                ("set-cookie".into(), format!("gsid=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax{}", self.secure_attr())),
+                ("set-cookie".into(), format!("{SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax{}", self.secure_attr())),
             ],
             Vec::new(),
         )
@@ -687,7 +694,7 @@ impl Demo {
         };
         let sealed = self.seal(&serde_json::json!({"ids": [pending.id], "browser": browser}));
         let secure = if client.config.finish_uri.as_deref().unwrap_or("").starts_with("https:") { "; Secure" } else { "" };
-        let cookie = format!("gpending={sealed}; Path=/callback; Max-Age=600; HttpOnly; SameSite=Lax{secure}");
+        let cookie = format!("{PENDING_COOKIE}={sealed}; Path=/callback; Max-Age=600; HttpOnly; SameSite=Lax{secure}");
         reply(
             302,
             vec![
@@ -700,23 +707,23 @@ impl Demo {
         )
     }
 
-    /// The `gsid` cookie: it names the browser, never one sign-in, so two
+    /// The session cookie (`SESSION_COOKIE`): it names the browser, never one sign-in, so two
     /// sign-ins finishing at once both answer the same cookie and the
     /// browser is left holding the one sign-in the server kept.
     fn browser_cookie(&self, browser: &str) -> String {
-        format!("gsid={}; Path=/; HttpOnly; SameSite=Lax{}", self.seal(&serde_json::json!({"browser": browser})), self.secure_attr())
+        format!("{SESSION_COOKIE}={}; Path=/; HttpOnly; SameSite=Lax{}", self.seal(&serde_json::json!({"browser": browser})), self.secure_attr())
     }
 
-    /// The browser id the request's `gsid` cookie names, signed in or not.
+    /// The browser id the request's session cookie (`SESSION_COOKIE`) names, signed in or not.
     fn browser_id(&self, req: &Request) -> Option<String> {
-        let opened = self.unseal(cookie_value(&req.headers, "gsid"))?;
+        let opened = self.unseal(cookie_value(&req.headers, SESSION_COOKIE))?;
         opened.get("browser").and_then(|item| item.as_str()).filter(|id| !id.is_empty()).map(str::to_string)
     }
 
     fn callback(self: &Arc<Self>, req: &Request) -> Outcome {
-        let pending = self.unseal(cookie_value(&req.headers, "gpending"));
+        let pending = self.unseal(cookie_value(&req.headers, PENDING_COOKIE));
         let ids = pending.as_ref().map(ids_of).unwrap_or_default();
-        let clear = "gpending=; Path=/callback; Max-Age=0; HttpOnly; SameSite=Lax".to_string();
+        let clear = format!("{PENDING_COOKIE}=; Path=/callback; Max-Age=0; HttpOnly; SameSite=Lax");
         let client = match self.ensure_client() {
             Ok(client) => client,
             Err(err) => return self.fail_page(&err, vec![("set-cookie".into(), clear)]),
@@ -778,7 +785,7 @@ impl Demo {
             vec![
                 ("location".into(), "/".into()),
                 ("cache-control".into(), "no-store".into()),
-                ("set-cookie".into(), format!("gsid=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax{}", self.secure_attr())),
+                ("set-cookie".into(), format!("{SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax{}", self.secure_attr())),
             ],
             Vec::new(),
         )
@@ -894,6 +901,11 @@ impl Demo {
         let demo_headers = Arc::clone(self);
         let mut opt = ReceiverOpt::new(transmitter.clone(), on_end);
         opt.set_headers(move |method, url, body| demo_headers.receiver_headers(method, url, body));
+        // A 401 means the transmitter no longer takes the cached grant
+        // (revoked, expired or finalized): drop it, and the receiver's retry
+        // asks receiver_headers again, which requests a new one.
+        let demo_unauthorized = Arc::clone(self);
+        opt.set_on_unauthorized(move |_method, _url| demo_unauthorized.drop_receiver_grant());
         opt.tls = client.tls();
         opt.poll_interval_ms = interval;
         opt.add_subjects = client.config.ssf.as_ref().map_or(true, |ssf| ssf.add_subjects);
@@ -921,6 +933,15 @@ impl Demo {
         state.receiver_state = format!("polling stream {stream_id} at {transmitter}");
         state.receiver = Some(receiver.clone());
         Some(receiver)
+    }
+
+    /// Forgets the receiver's cached grant, after the transmitter answered
+    /// 401 to it. The next Shared Signals call requests a new one.
+    fn drop_receiver_grant(&self) {
+        let mut held = self.receiver_grant.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if held.take().is_some() {
+            println!("ssf: the transmitter refused the application's grant (401); requesting a new one");
+        }
     }
 
     /// The headers of one Shared Signals call: the receiver's OWN grant,
@@ -1903,6 +1924,37 @@ mod tests {
         }
     }
 
+    /// The cookies are named for this repository, so another demo on the
+    /// same host (another port) cannot overwrite them (#86).
+    #[test]
+    fn the_cookie_names_are_this_repositorys_own() {
+        assert_eq!(SESSION_COOKIE, "gnap_caep_risc_rust_sid");
+        assert_eq!(PENDING_COOKIE, "gnap_caep_risc_rust_pending");
+    }
+
+    /// A 401 from the transmitter drops the receiver's cached grant, so the
+    /// next call's headers request a new one (#86).
+    #[test]
+    fn a_401_drops_the_receivers_cached_grant() {
+        let demo = Demo::new("http://127.0.0.1:1".into(), true, "1".into());
+        *demo.receiver_grant.lock().unwrap() = Some(gnap_caep_risc::Grant {
+            access_token: "old".into(),
+            bearer: false,
+            access: serde_json::json!([]),
+            expires_in: None,
+            expires_at: None,
+            manage: None,
+            continuation: None,
+            instance_id: None,
+            subject: None,
+            grant_id: None,
+        });
+        demo.drop_receiver_grant();
+        assert!(demo.receiver_grant.lock().unwrap().is_none());
+        demo.drop_receiver_grant();
+        assert!(demo.receiver_grant.lock().unwrap().is_none());
+    }
+
     #[test]
     fn the_status_routes_need_a_session_and_pages_carry_the_csp() {
         let demo = Arc::new(Demo::new("http://127.0.0.1:1".into(), true, "1".into()));
@@ -2162,7 +2214,7 @@ mod tests {
         let mut state = demo.state.lock().unwrap();
         state.sessions.insert(local.to_string(), session);
         state.browsers.insert(browser.clone(), local.to_string());
-        vec![("cookie".into(), format!("gsid={}", demo.seal(&serde_json::json!({"browser": browser}))))]
+        vec![("cookie".into(), format!("{SESSION_COOKIE}={}", demo.seal(&serde_json::json!({"browser": browser}))))]
     }
 
     fn with(method: &str, path: &str, query: &[(&str, &str)], headers: &[(String, String)]) -> Request {
@@ -2206,7 +2258,7 @@ mod tests {
         assert!(page.headers.iter().any(|(k, v)| k == "cache-control" && v == "no-store"));
         let another = demo.dispatch(&with("POST", "/login/another", &[], &cookie)).outgoing;
         assert!(another.headers.iter().any(|(k, v)| k == "location" && v == "/?another=1"));
-        assert!(another.headers.iter().any(|(k, v)| k == "set-cookie" && v.starts_with("gsid=;")));
+        assert!(another.headers.iter().any(|(k, v)| k == "set-cookie" && v.starts_with(&format!("{SESSION_COOKIE}=;"))));
         assert!(demo.state.lock().unwrap().sessions.is_empty(), "the sign-in here ended");
         let home = String::from_utf8(demo.dispatch(&with("GET", "/", &[("another", "1")], &cookie)).outgoing.body).unwrap();
         assert!(home.contains("You are signed out of this demo") || home.contains("not configured"), "{home}");
@@ -2414,7 +2466,7 @@ mod tests {
         for (public, secure) in [("https://demo.example", true), ("http://127.0.0.1:1", false)] {
             let (demo, _jars) = many_signed_in(if secure { "https" } else { "http" }, public, 0);
             let (outgoing, _sid) = demo.place("b-https", &grant, None);
-            let cookie = outgoing.headers.iter().find(|(k, v)| k == "set-cookie" && v.starts_with("gsid=")).map(|(_, v)| v.clone()).unwrap();
+            let cookie = outgoing.headers.iter().find(|(k, v)| k == "set-cookie" && v.starts_with(&format!("{SESSION_COOKIE}="))).map(|(_, v)| v.clone()).unwrap();
             assert_eq!(cookie.contains("; Secure"), secure, "{public}: {cookie}");
         }
     }
@@ -2594,7 +2646,7 @@ mod tests {
             let demo = demo_against(&format!("twice-{round}"), &base);
             let mut jar = Vec::new();
             // The first sign-in's redirect is followed in one tab before the second starts in
-            // another, so each callback carries its own `gpending`.
+            // another, so each callback carries its own pending cookie.
             let a = start_sign_in(&demo, &seen, &mut jar);
             let cookies_a = jar.clone();
             let b = start_sign_in(&demo, &seen, &mut jar);
@@ -2615,11 +2667,11 @@ mod tests {
                 .iter()
                 .map(|out| {
                     assert_eq!(out.status, 303, "round {round}: both sign-ins finish");
-                    out.headers.iter().find(|(k, v)| k == "set-cookie" && v.starts_with("gsid=")).map(|(_, v)| v.split(';').next().unwrap().to_string()).unwrap()
+                    out.headers.iter().find(|(k, v)| k == "set-cookie" && v.starts_with(&format!("{SESSION_COOKIE}="))).map(|(_, v)| v.split(';').next().unwrap().to_string()).unwrap()
                 })
                 .collect();
             assert_eq!(gsids[0], gsids[1], "round {round}: both answers name the same browser, whichever arrives last");
-            let jar = vec![("gsid".to_string(), gsids[0].clone())];
+            let jar = vec![(SESSION_COOKIE.to_string(), gsids[0].clone())];
             let kept = demo.session_id(&with("GET", "/", &[], &cookie_header(&jar))).expect("the browser is signed in");
             let state = demo.state.lock().unwrap();
             assert_eq!(state.sessions.keys().cloned().collect::<Vec<_>>(), vec![kept.clone()], "round {round}: one sign-in is kept");
@@ -2785,7 +2837,7 @@ mod tests {
         #[test]
         fn signed_out_both_protected_pages_are_401() {
             let (demo, _realm) = pep_demo("signed-out");
-            let stale = vec![("cookie".to_string(), format!("gsid={}", demo.seal(&serde_json::json!({"browser": "ended"}))))];
+            let stale = vec![("cookie".to_string(), format!("{SESSION_COOKIE}={}", demo.seal(&serde_json::json!({"browser": "ended"}))))];
             for cookie in [Vec::new(), stale] {
                 for (method, path) in [("GET", "/attribute-protected"), ("GET", "/orders/42"), ("POST", "/orders/42")] {
                     let (status, html) = page(&demo, method, path, &cookie);

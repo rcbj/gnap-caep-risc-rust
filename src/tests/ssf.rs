@@ -60,6 +60,9 @@ pub(super) struct Tx {
     pub(super) streams: Vec<Value>,
     pub(super) created: i64,
     authorization: String,
+    /// The one Authorization value accepted; anything else is 401 (a token
+    /// the transmitter no longer takes).
+    pub(super) valid_token: String,
     /// Every PATCH body, and whether PATCH is refused (405).
     pub(super) patches: Vec<Value>,
     pub(super) refuse_patch: bool,
@@ -91,6 +94,7 @@ pub(super) fn start_transmitter() -> (thread::JoinHandle<()>, Arc<Mutex<Tx>>, St
         streams: Vec::new(),
         created: 0,
         authorization: String::new(),
+        valid_token: "GNAP app-token".into(),
         patches: Vec::new(),
         refuse_patch: false,
         poll_status: 0,
@@ -123,7 +127,7 @@ pub(super) fn start_transmitter() -> (thread::JoinHandle<()>, Arc<Mutex<Tx>>, St
 fn handle(state: &Mutex<Tx>, method: &str, path: &str, headers: &HashMap<String, String>, body: &str) -> String {
     let mut tx = state.lock().unwrap();
     tx.authorization = headers.get("authorization").cloned().unwrap_or_default();
-    if tx.authorization != "GNAP app-token" && path != "/.well-known/ssf-configuration" && !path.starts_with("/jwks") {
+    if tx.authorization != tx.valid_token && path != "/.well-known/ssf-configuration" && !path.starts_with("/jwks") {
         return http(401, &json!({"error": "invalid_token"}).to_string());
     }
     let base = tx.base.clone();
@@ -677,4 +681,94 @@ fn concurrency_a_revocation_for_one_person_ends_only_theirs() {
     gone.sort();
     assert_eq!(gone, vec!["A-1".to_string(), "A-2".to_string(), "B-1".to_string(), "B-2".to_string()]);
     receiver.stop();
+}
+
+/// The application's own grant, as a GNAP demo caches it: one token until the
+/// `on_unauthorized` hook drops it, then a new one (#86).
+struct GrantCache {
+    current: Mutex<Option<String>>,
+    issued: Mutex<usize>,
+}
+
+impl GrantCache {
+    fn headers(&self) -> Vec<(String, String)> {
+        let mut current = self.current.lock().unwrap();
+        if current.is_none() {
+            let mut issued = self.issued.lock().unwrap();
+            *issued += 1;
+            *current = Some(format!("GNAP grant-{issued}"));
+        }
+        vec![("authorization".into(), current.clone().unwrap())]
+    }
+}
+
+#[test]
+fn a_401_goes_to_on_unauthorized_and_the_poll_succeeds_with_a_new_grant() {
+    let (_server, state, base) = start_transmitter();
+    state.lock().unwrap().valid_token = "GNAP grant-1".into();
+    let cache = Arc::new(GrantCache { current: Mutex::new(None), issued: Mutex::new(0) });
+    let told = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let ended = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let ended_cb = ended.clone();
+    let mut opt = ReceiverOpt::new(base, Arc::new(move |ids, _event| ended_cb.lock().unwrap().push(ids.to_vec())));
+    opt.poll_interval_ms = 60_000;
+    opt.add_subjects = false;
+    let headers_cache = cache.clone();
+    opt.set_headers(move |_m, _u, _b| headers_cache.headers());
+    let hook_cache = cache.clone();
+    let hook_told = told.clone();
+    opt.set_on_unauthorized(move |method, url| {
+        hook_told.lock().unwrap().push((method.to_string(), url.to_string()));
+        *hook_cache.current.lock().unwrap() = None;
+    });
+    let receiver = SignalsReceiver::new(opt).unwrap();
+    receiver.start().unwrap();
+    receiver.stop();
+    receiver.track(TrackedSession { local_id: "L-a1".into(), person: Some("urn:uuid:alice".into()), email: None, idp_session: Some("IDP-A1".into()), grant_id: None, expires_at: None });
+    assert_eq!(*cache.issued.lock().unwrap(), 1);
+    assert!(told.lock().unwrap().is_empty());
+
+    // The transmitter stops taking grant-1 (its grant was finalized) and will take only a new one.
+    let iss = {
+        let mut tx = state.lock().unwrap();
+        tx.valid_token = "GNAP grant-2".into();
+        tx.base.clone()
+    };
+    deliver(
+        &state,
+        Events::SESSION_REVOKED,
+        json!({"format": "complex", "user": {"format": "iss_sub", "iss": iss, "sub": "urn:uuid:alice"}, "session": {"format": "opaque", "id": "IDP-A1"}}),
+        json!({}),
+        rsa_key(),
+        None,
+        None,
+    );
+    let polls_before = state.lock().unwrap().polls;
+    receiver.poll_once().unwrap();
+    let told = told.lock().unwrap().clone();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].0, "POST");
+    assert!(told[0].1.contains("/ssf/poll/"), "{told:?}");
+    assert_eq!(*cache.issued.lock().unwrap(), 2);
+    // The stub counts a poll only once its Authorization passed, so the refused one is not counted.
+    assert_eq!(state.lock().unwrap().polls, polls_before + 1, "one poll answered, with the new grant");
+    assert_eq!(state.lock().unwrap().authorization, "GNAP grant-2");
+    assert_eq!(ended.lock().unwrap().clone(), vec![vec!["L-a1".to_string()]]);
+    receiver.poll_once().unwrap();
+    assert_eq!(*cache.issued.lock().unwrap(), 2, "the new grant is kept");
+}
+
+#[test]
+fn without_on_unauthorized_a_401_is_a_failed_poll() {
+    let (_server, state, base) = start_transmitter();
+    let mut opt = ReceiverOpt::new(base, Arc::new(|_ids, _event| {}));
+    opt.poll_interval_ms = 60_000;
+    opt.add_subjects = false;
+    opt.headers = Some(Arc::new(|_m, _u, _b| vec![("authorization".into(), "GNAP app-token".into())]));
+    let receiver = SignalsReceiver::new(opt).unwrap();
+    receiver.start().unwrap();
+    receiver.stop();
+    state.lock().unwrap().valid_token = "GNAP another".into();
+    let err = receiver.poll_once().must_err();
+    assert!(err.to_string().contains("401"), "{err}");
 }

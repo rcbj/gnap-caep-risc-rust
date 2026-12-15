@@ -30,6 +30,7 @@ from urllib.parse import quote, urlsplit, urlunsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from admin_transactions import AdminTransactions  # noqa: E402
 from redirects import demo_port, redirects_for  # noqa: E402
 from trust_chain import save_trust_chain, trust_path, unverified_context  # noqa: E402
 
@@ -481,6 +482,39 @@ def mint_admin_token(base, secret, scope="admin:read admin:write"):
     return token
 
 
+def make_api(base, token, mint_security, request=None):
+    """The script's one way into /admin-api: api(path, body=None, method="POST", security=False).
+
+    A change iya-sts counts as security (a Directory > Policies policy, such as the realm's custom
+    attributes) needs admin:security, held through SECURITY_ADMIN, which iya-sts seeds sts-api-client
+    in. A call with security=True carries such a token, minted by mint_security on first use and
+    used for those calls alone; every other call carries `token` (admin:read admin:write). A call to
+    an operation iya-sts marks as needing a transaction gets a fresh Iya-Transaction-ID, made with
+    the token that call carries (scripts/admin_transactions.py). request is the HTTP layer (_json;
+    a stub in the tests).
+    """
+    request = request or _json
+    transactions = AdminTransactions(base, request)
+    security_token = []
+
+    def api(path, body=None, method="POST", security=False):
+        used = token
+        if security:
+            if not security_token:
+                security_token.append(mint_security())
+            used = security_token[0]
+        headers = {"accept": "application/json", "authorization": f"Bearer {used}"}
+        headers.update(transactions.headers_for(method, f"/admin-api{path}", used))
+        payload = None
+        if body is not None:
+            headers["content-type"] = "application/json"
+            payload = json.dumps(body)
+        answer = request(f"{base}/admin-api{path}", method, headers, payload)
+        return AdminTransactions.check(answer, method, f"/admin-api{path}")
+
+    return api
+
+
 def _b64url(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
@@ -899,25 +933,7 @@ def main(argv=None):
     if not secret:
         raise RuntimeError("neither ADMIN_API_CLIENT_SECRET nor STS_ADMIN_API_CLIENT_SECRET is set, so no /admin-api token can be minted.")
     token = mint_admin_token(base, secret)
-    security_token = []
-
-    def api(path, body=None, method="POST", security=False):
-        # A change iya-sts counts as security (a Directory > Policies policy,
-        # such as the realm's custom attributes) needs admin:security, held
-        # through SECURITY_ADMIN, which iya-sts seeds sts-api-client in. That
-        # token is minted only when such a call is made, and used for it
-        # alone; every other call carries admin:read and admin:write.
-        bearer = token
-        if security:
-            if not security_token:
-                security_token.append(mint_admin_token(base, secret, "admin:read admin:security"))
-            bearer = security_token[0]
-        headers = {"accept": "application/json", "authorization": f"Bearer {bearer}"}
-        payload = None
-        if body is not None:
-            headers["content-type"] = "application/json"
-            payload = json.dumps(body)
-        return _json(f"{base}/admin-api{path}", method, headers, payload)
+    api = make_api(base, token, lambda: mint_admin_token(base, secret, "admin:read admin:security"))
 
     plan = plan_for(files, base, args["test_user"], key_json)
     create = next(call for call in plan if call["when"] == "create")

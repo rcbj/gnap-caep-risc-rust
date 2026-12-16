@@ -168,3 +168,14 @@ print(json.dumps(out))
     assert_eq!(fresh, ["/applications/fga-create-policy", "/xacml/import-alfa", "/applications/fga-enable"], "none enforced yet: made, written, enforced");
     assert_eq!(section["pep"]["mode"], "local");
 }
+
+/// `scripts/test_admin_transactions.py`: the Iya-Transaction-ID on a marked
+/// /admin-api call (and none on an unmarked one), a fresh identifier per
+/// call, made with the call's own token, and the fallback without it
+/// (#86).
+#[test]
+fn the_install_script_sends_a_transaction_id_on_marked_calls() {
+    let script = format!("{}/scripts/test_admin_transactions.py", env!("CARGO_MANIFEST_DIR"));
+    let out = Command::new("python3").arg("-I").arg(&script).output().unwrap();
+    assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+}

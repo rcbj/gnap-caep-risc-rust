@@ -280,6 +280,9 @@ pub type HeaderFn = dyn Fn(&str, &str, Option<&str>) -> Vec<(String, String)> + 
 type HandlerFn = dyn Fn(&SignalEvent) + Send + Sync;
 /// Receives the receiver's error lines (see `ReceiverOpt::on_error`).
 pub type ErrorFn = dyn Fn(&str) + Send + Sync;
+/// Told of a 401 from the transmitter, with the method and URL of the call
+/// (see `ReceiverOpt::on_unauthorized`).
+pub type UnauthorizedFn = dyn Fn(&str, &str) + Send + Sync;
 
 pub struct ReceiverOpt {
     pub transmitter: String,
@@ -295,6 +298,15 @@ pub struct ReceiverOpt {
     /// handler that panicked, and a stream update the transmitter refused.
     /// `None` prints them to standard output, as before.
     pub on_error: Option<Arc<ErrorFn>>,
+    /// Called when the transmitter answers a call 401: the credential the
+    /// `headers` function supplied is unknown, revoked or expired (iya-sts
+    /// says so for a GNAP token whose grant was finalized, STS-GNAP-0541).
+    /// The application drops whatever it cached for those headers (a GNAP
+    /// application its client-only grant), and the receiver then asks
+    /// `headers` again and sends the same call once more. Without it a 401
+    /// is a failed call, as before, and the poll keeps failing until the
+    /// credential changes by itself.
+    pub on_unauthorized: Option<Arc<UnauthorizedFn>>,
     /// Tell the transmitter which subjects this application cares about
     /// (SSF 1.0 §8.1.3.2 and §8.1.3.3): Add Subject when `track` starts
     /// following a person's first sign-in, Remove Subject when the last one
@@ -326,6 +338,7 @@ impl ReceiverOpt {
             poll_interval_ms: 5000,
             max_events: 50,
             on_error: None,
+            on_unauthorized: None,
             add_subjects: true,
             #[cfg(feature = "pep")]
             pep: None,
@@ -337,6 +350,14 @@ impl ReceiverOpt {
         F: Fn(&str, &str, Option<&str>) -> Vec<(String, String)> + Send + Sync + 'static,
     {
         self.headers = Some(Arc::new(headers));
+    }
+
+    /// Sets `on_unauthorized`.
+    pub fn set_on_unauthorized<F>(&mut self, hook: F)
+    where
+        F: Fn(&str, &str) + Send + Sync + 'static,
+    {
+        self.on_unauthorized = Some(Arc::new(hook));
     }
 }
 
@@ -371,6 +392,7 @@ struct Shared {
     interval: i64,
     max_events: i64,
     on_error: Option<Arc<ErrorFn>>,
+    on_unauthorized: Option<Arc<UnauthorizedFn>>,
     add_subjects: bool,
     /// The PEP whose policy events this stream carries, told by `start`
     /// whether the stream does.
@@ -439,6 +461,7 @@ impl SignalsReceiver {
                 interval: opt.poll_interval_ms,
                 max_events: opt.max_events,
                 on_error: opt.on_error,
+                on_unauthorized: opt.on_unauthorized,
                 add_subjects: opt.add_subjects,
                 #[cfg(feature = "pep")]
                 pep: event_pep,
@@ -1148,14 +1171,29 @@ impl Shared {
         }
     }
 
+    /// One call to the transmitter. A 401 goes to `on_unauthorized`, and
+    /// then the call is sent once more with headers asked for again, so a
+    /// credential the application replaced in the hook is used at once.
     fn call(&self, method: &str, url: &str, body: Option<&Value>) -> Result<(u16, Value), Error> {
         let text = match body {
             Some(value) => Some(serde_json::to_string(value).map_err(|err| fail("ssf", err.to_string()))?),
             None => None,
         };
+        let (status, parsed) = self.send_once(method, url, text.as_deref())?;
+        if status != 401 {
+            return Ok((status, parsed));
+        }
+        let Some(hook) = &self.on_unauthorized else { return Ok((status, parsed)) };
+        if catch_unwind(AssertUnwindSafe(|| hook(method, url))).is_err() {
+            self.report("ssf: the on_unauthorized hook panicked");
+        }
+        self.send_once(method, url, text.as_deref())
+    }
+
+    fn send_once(&self, method: &str, url: &str, text: Option<&str>) -> Result<(u16, Value), Error> {
         let mut headers = Vec::new();
         if let Some(func) = &self.headers {
-            headers.extend(func(method, url, text.as_deref()));
+            headers.extend(func(method, url, text));
         }
         if !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("accept")) {
             headers.push(("accept".into(), "application/json".into()));
@@ -1163,7 +1201,7 @@ impl Shared {
         if text.is_some() && !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type")) {
             headers.push(("content-type".into(), "application/json".into()));
         }
-        let answer = http::send(url, method, &headers, text.as_deref(), &self.tls, "ssf")?;
+        let answer = http::send(url, method, &headers, text, &self.tls, "ssf")?;
         let parsed = if answer.body.is_empty() { Value::Null } else { serde_json::from_str(&answer.body).unwrap_or(Value::String(answer.body)) };
         Ok((answer.status, parsed))
     }

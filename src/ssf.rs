@@ -215,7 +215,8 @@ impl Index {
         ];
         let refs: Vec<(&str, &str)> = facets.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let record = serde_json::to_value(&stored).unwrap_or(Value::Null);
-        self.sealed.put(&stored.local_id, &record, &refs);
+        // The expiry (ms) lets the bound remove an expired sign-in first.
+        self.sealed.put_until(&stored.local_id, &record, &refs, stored.expires_at.filter(|at| *at > 0.0).map(|at| at as u64));
     }
 
     fn get(&self, local_id: &str) -> Option<TrackedSession> {
@@ -1086,6 +1087,7 @@ impl Shared {
             return Vec::new();
         }
         let mut inner = self.inner.lock().unwrap();
+        let mut by_session = Vec::new();
         if let Some(idp) = subject.get("idp_session").and_then(|v| v.as_str()) {
             // The session an event names is a sign-on session at the provider, or a GNAP grant
             // (`gnap-grant:<id>`), which only the sign-ins holding that grant match.
@@ -1098,9 +1100,12 @@ impl Shared {
                     }
                 }
             }
-            if !found.is_empty() || kind == Events::SESSION_REVOKED {
+            // Only CAEP session-revoked is about one session; every other
+            // event naming `{user, session}` is about the whole account.
+            if kind == Events::SESSION_REVOKED {
                 return found;
             }
+            by_session = found;
         }
         if let Some(person) = subject.get("person").and_then(|v| v.as_str()) {
             return inner.index.find("person", person);
@@ -1109,7 +1114,8 @@ impl Shared {
             let wanted = email.to_ascii_lowercase();
             return inner.index.find("email", &wanted);
         }
-        Vec::new()
+        // An account-wide event that names only a session: that session.
+        by_session
     }
 
     /// The subject a tracked sign-in is followed by, in the form `handle`

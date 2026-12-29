@@ -17,7 +17,7 @@ mod subject;
 pub mod token_cache;
 mod urlutil;
 
-pub use client::{Client, Finished, Grant, GrantResult, Pending};
+pub use client::{Client, Finished, Grant, GrantResult, Pending, PUSH_TOKEN_PARAM};
 pub use config::{resolve, Config, Display, SsfConfig};
 pub use error::{Continuation, Error};
 pub use http::{Answer, TlsOpt};

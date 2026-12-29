@@ -471,6 +471,10 @@ impl ClientCertVerifier for AllowAny {
 }
 
 fn client(stub: &Stub, proof: &str) -> Client {
+    client_finishing(stub, proof, "redirect")
+}
+
+fn client_finishing(stub: &Stub, proof: &str, finish_method: &str) -> Client {
     let body = json!({
         "grantEndpoint": format!("{}/gnap", stub.base),
         "idTokenIssuer": stub.base,
@@ -483,7 +487,7 @@ fn client(stub: &Stub, proof: &str) -> Client {
         "privateKey": stub.client_key,
         "certificate": stub.client_cert,
         "finishUri": "http://127.0.0.1:3000/callback",
-        "finishMethod": "redirect",
+        "finishMethod": finish_method,
         "tlsCa": stub.server_cert,
     });
     Client::new(Client::resolve(&body, std::path::Path::new(".")).unwrap())
@@ -936,4 +940,28 @@ fn the_default_client_works_with_every_opt_in_off() {
     let grant = signed_in(&gnap, &stub, "defaults");
     let next = gnap.rotate(&grant).unwrap();
     gnap.revoke(&next).unwrap();
+}
+
+#[test]
+fn a_push_finish_names_its_grant_by_a_token_of_its_own() {
+    let stub = start_server();
+    let gnap = client_finishing(&stub, "httpsig", "push");
+    let (first, request) = started(&gnap, &stub);
+    let (second, _) = started(&gnap, &stub);
+    let uri = url::Url::parse(request["interact"]["finish"]["uri"].as_str().unwrap()).unwrap();
+    assert_eq!(uri.path(), "/callback");
+    let token = uri.query_pairs().find(|(k, _)| k == crate::PUSH_TOKEN_PARAM).map(|(_, v)| v.to_string()).unwrap();
+    let pending = first.pending.as_ref().unwrap();
+    assert_eq!(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&token).unwrap().len(), 32);
+    assert!(token != pending.id && token != pending.client_nonce, "independent of the id and the nonce");
+    assert_ne!(token, second.pending.as_ref().unwrap().push_token);
+    assert!(!format!("{pending:?}").contains(&token));
+    let digest = finish_hash(request["interact"]["finish"]["nonce"].as_str().unwrap(), "ref-p", &format!("{}/gnap", stub.base));
+    let other = second.pending.as_ref().unwrap().push_token.clone();
+    let err = gnap.finish_push_at(&other, &json!({"hash": digest, "interact_ref": "ref-p"})).must_err();
+    assert!(err.to_string().contains("not a sign-in"), "another grant's token compares only that grant: {err}");
+    let done = gnap.finish_push_at(&token, &json!({"hash": digest, "interact_ref": "ref-p"})).unwrap();
+    assert_eq!(done.grant.access_token, "access-1");
+    let again = gnap.finish_push_at(&token, &json!({"hash": digest, "interact_ref": "ref-p"})).must_err();
+    assert!(again.to_string().contains("already used"), "{again}");
 }

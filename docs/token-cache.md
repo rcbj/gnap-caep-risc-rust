@@ -46,6 +46,16 @@ An application that wants `credential-change`, `token-claims-change` or `identif
 
 An application that keeps grants for many sessions can use the same building blocks. `SealedCache` takes a `CacheBackend`: `MemoryBackend`, or your Redis or SQL store with an optional `compare_and_set`. It also takes a `CacheKeyProvider`: `MemoryKeyProvider`, `StaticKeyProvider` for several processes with rotation by `kid`, or your KMS. `by_id` answers `Ok(None)` for an unknown `kid` and `Err` when the KMS is down. Either is a miss that keeps the entry; only a malformed or unauthenticated entry is deleted. Each entry carries a random generation, and the version a read reports combines it with your store's version. So a compare-and-set cannot land on an entry that was deleted and created again, even in a store whose versions restart at 1. `Lifetimes` sets the idle and absolute limits (24 hours and 30 days by default, `0` for off). This crate never depends on a KMS or store SDK.
 
+
+## Indexes, bounds and versions
+
+- An index list (person, session or grant to entries) is never read as empty, and never overwritten, while its key is unavailable. The operation reports `KeyUnavailable` instead.
+- An entry is listed in its indexes before it is written. A listed member whose entry does not exist yet is not pruned for 60 seconds. So a failure part-way leaves a listed entry that does not exist, never a stored entry that an event cannot find.
+- At the size bound, an entry past its expiry goes first, then the oldest-written. The choice is made from plaintext, identifier-free metadata, without opening any entry. A sealed index removes an entry together with its index rows, and a live entry's index row is never dropped to make room.
+- Versions are below 2^53, so they survive JSON, and they are never reused.
+- Base64url is canonical: a padded or otherwise non-canonical envelope is malformed.
+- An account-wide event that names `{user, session}` ends every session of the person. Only CAEP `session-revoked` is narrowed to the session it names.
+
 ## Wiping
 
 Keys are `Zeroizing<[u8; 32]>`, and every sealed plaintext is `Zeroizing` too. The `String` fields of `Grant` belong to the application, and the library does not wipe them. The hardening helpers are opt-in, and the library never calls them.

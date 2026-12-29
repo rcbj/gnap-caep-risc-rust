@@ -825,3 +825,34 @@ fn each_revoking_event_ends_exactly_the_persons_sign_ins() {
     assert_eq!(ended.lock().unwrap().clone(), vec!["opted-1".to_string()]);
     receiver.stop();
 }
+
+/// An account-wide event that names `{user, session}` ends every sign-in of
+/// the person; only CAEP session-revoked is narrowed to the session.
+#[test]
+fn an_account_wide_event_naming_a_session_ends_every_sign_in_of_the_person() {
+    warm_keys();
+    let (_server, state, base) = start_transmitter();
+    let ended = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ended_cb = ended.clone();
+    let mut opt = ReceiverOpt::new(base.clone(), Arc::new(move |ids, _event| ended_cb.lock().unwrap().extend(ids.iter().cloned())));
+    opt.poll_interval_ms = 60_000;
+    opt.add_subjects = false;
+    opt.headers = Some(Arc::new(|_m, _u, _b| vec![("authorization".into(), "GNAP app-token".into())]));
+    let receiver = SignalsReceiver::new(opt).unwrap();
+    receiver.start().unwrap();
+    let at = |local: &str, idp: &str| TrackedSession { idp_session: Some(idp.into()), ..sign_in(local, "hank") };
+    receiver.track(at("h-1", "IDP-1"));
+    receiver.track(at("h-2", "IDP-2"));
+    let subject = json!({"format": "complex", "user": {"format": "iss_sub", "iss": base, "sub": "hank"}, "session": {"format": "opaque", "id": "IDP-1"}});
+    deliver(&state, Events::SESSION_REVOKED, subject.clone(), json!({}), rsa_key(), None, None);
+    receiver.poll_once().unwrap();
+    assert_eq!(ended.lock().unwrap().clone(), vec!["h-1".to_string()], "session-revoked: the one session");
+    receiver.track(at("h-1", "IDP-1"));
+    ended.lock().unwrap().clear();
+    deliver(&state, Events::ACCOUNT_DISABLED, subject, json!({}), rsa_key(), None, None);
+    receiver.poll_once().unwrap();
+    let mut gone = ended.lock().unwrap().clone();
+    gone.sort();
+    assert_eq!(gone, vec!["h-1".to_string(), "h-2".to_string()], "account-disabled: every sign-in");
+    receiver.stop();
+}

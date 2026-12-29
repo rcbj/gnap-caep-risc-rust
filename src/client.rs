@@ -33,6 +33,10 @@ pub struct Pending {
     /// The client nonce of the interaction-finish hash. Internal: held only
     /// inside the sealed grant-in-progress state, never printed.
     pub(crate) client_nonce: String,
+    /// The push finish's token (`gnap_push` in `finish.uri`): a random value
+    /// per grant that finds this grant in progress without opening any other.
+    #[serde(default)]
+    pub(crate) push_token: String,
     pub server_nonce: String,
     pub continuation: Continuation,
     pub continue_not_before: f64,
@@ -99,6 +103,20 @@ pub struct Finished {
     pub grant: Grant,
 }
 
+/// Which grants in progress a finish is compared against.
+enum Select<'a> {
+    /// The ids this browser was given (`finish_redirect`).
+    Allowed(&'a [String]),
+    /// The one a push token names (`finish_push_at`).
+    Push(String),
+    /// Every one (`finish_push` without the token).
+    All,
+}
+
+/// The query parameter a push finish's `finish.uri` carries the grant's push
+/// token in; give its value to [`Client::finish_push_at`].
+pub const PUSH_TOKEN_PARAM: &str = "gnap_push";
+
 struct State {
     metadata: Option<Map<String, Value>>,
     instance_id: Option<String>,
@@ -109,6 +127,8 @@ struct State {
     /// Each one itself is sealed in `Client::sealed` (AES-256-GCM under a
     /// key generated for this client and held only in memory).
     pending: HashMap<String, f64>,
+    /// Push finishes: the slot of a grant's push token to its pending slot.
+    push: HashMap<String, String>,
     /// The slots of `pending` in the order they were started (slots no longer
     /// pending are skipped), so the oldest is the one evicted.
     order: VecDeque<String>,
@@ -181,6 +201,7 @@ impl Client {
                 assertions,
                 jwks: None,
                 pending: HashMap::new(),
+                push: HashMap::new(),
                 order: VecDeque::new(),
                 used: VecDeque::new(),
                 #[cfg(feature = "pep")]
@@ -216,6 +237,7 @@ impl Client {
         rand::rng().fill_bytes(&mut nonce);
         let client_nonce = crate::codec::b64url(&nonce);
         let mut body = Map::new();
+        let mut push_token = String::new();
         body.insert("access_token".into(), Value::Object(Map::from_iter([("access".into(), Value::Array(rights))])));
         body.insert("client".into(), self.client_member()?);
         if let Some(finish) = &self.config.finish_uri {
@@ -223,7 +245,18 @@ impl Client {
             interact.insert("start".into(), Value::Array(self.config.interaction_start.iter().cloned().map(Value::String).collect()));
             let mut finish_doc = Map::new();
             finish_doc.insert("method".into(), Value::String(self.config.finish_method.clone()));
-            finish_doc.insert("uri".into(), Value::String(finish.clone()));
+            // A push finish names the grant by a random token of its own in
+            // the URI, so the finish finds it without opening the others.
+            if self.config.finish_method == "push" {
+                let mut token = [0u8; 32];
+                rand::rng().fill_bytes(&mut token);
+                push_token = crate::codec::b64url(&token);
+                let mut uri = url::Url::parse(finish).map_err(|_| fail("config", "finishUri is not a URL"))?;
+                uri.query_pairs_mut().append_pair(PUSH_TOKEN_PARAM, &push_token);
+                finish_doc.insert("uri".into(), Value::String(uri.to_string()));
+            } else {
+                finish_doc.insert("uri".into(), Value::String(finish.clone()));
+            }
             finish_doc.insert("nonce".into(), Value::String(client_nonce.clone()));
             interact.insert("finish".into(), Value::Object(finish_doc));
             body.insert("interact".into(), Value::Object(interact));
@@ -249,7 +282,7 @@ impl Client {
         self.remember_instance(answer.as_ref());
         if answer.as_ref().and_then(|doc| doc.get("interact")).is_some() {
             let doc = answer.as_ref().and_then(|v| v.as_object()).ok_or_else(|| fail("protocol", "the grant response has neither an interaction nor an access token"))?;
-            return Ok(GrantResult { redirect_url: Some(self.redirect_of(doc)?), pending: Some(self.remember_pending(doc, &client_nonce, expected_sub)?), grant: None });
+            return Ok(GrantResult { redirect_url: Some(self.redirect_of(doc)?), pending: Some(self.remember_pending(doc, &client_nonce, &push_token, expected_sub)?), grant: None });
         }
         if has_token(answer.as_ref()) {
             let grant = self.grant_from(answer.as_ref().unwrap_or(&Value::Null), None, None)?;
@@ -306,12 +339,25 @@ impl Client {
             return Err(fail("validation", "the finish redirect has no hash or interact_ref"));
         }
         let allowed: Vec<String> = allowed.iter().map(|s| s.as_ref().to_string()).collect();
-        let found = self.match_pending(digest.as_deref().unwrap(), interact.as_deref().unwrap(), Some(&allowed), true)?;
+        let found = self.match_pending(digest.as_deref().unwrap(), interact.as_deref().unwrap(), Select::Allowed(&allowed))?;
         self.finish(found, interact.unwrap(), digest.unwrap())
     }
 
     /// Finishes a push. The same one-time and blocking rules as [`Client::finish_redirect`].
+    /// Prefer [`Client::finish_push_at`]: without the push token this
+    /// compares the hash against every grant in progress.
     pub fn finish_push(&self, body: &Value) -> Result<Finished, Error> {
+        self.finish_push_inner(None, body)
+    }
+
+    /// Finishes a push delivered to `finish.uri`, given the value of its
+    /// `gnap_push` query parameter ([`PUSH_TOKEN_PARAM`]): the grant in
+    /// progress it names is the only one compared.
+    pub fn finish_push_at(&self, push_token: &str, body: &Value) -> Result<Finished, Error> {
+        self.finish_push_inner(Some(push_token), body)
+    }
+
+    fn finish_push_inner(&self, push_token: Option<&str>, body: &Value) -> Result<Finished, Error> {
         let Some(doc) = body.as_object() else { return Err(fail("validation", "a push finish is a JSON object")) };
         let digest = doc.get("hash").and_then(as_str).map(|s| s.to_string());
         let interact = doc.get("interact_ref").and_then(as_str).map(|s| s.to_string());
@@ -323,7 +369,8 @@ impl Client {
             }
             return Err(fail("validation", "a push finish needs hash and interact_ref"));
         }
-        let found = self.match_pending(digest.as_deref().unwrap(), interact.as_deref().unwrap(), None, false)?;
+        let only = push_token.map(|token| Select::Push(self.sealed.slot("push", token))).unwrap_or(Select::All);
+        let found = self.match_pending(digest.as_deref().unwrap(), interact.as_deref().unwrap(), only)?;
         self.finish(found, interact.unwrap(), digest.unwrap())
     }
 
@@ -554,7 +601,7 @@ impl Client {
         Ok(redirect.to_string())
     }
 
-    fn remember_pending(&self, answer: &Map<String, Value>, client_nonce: &str, expected_sub: Option<String>) -> Result<Pending, Error> {
+    fn remember_pending(&self, answer: &Map<String, Value>, client_nonce: &str, push_token: &str, expected_sub: Option<String>) -> Result<Pending, Error> {
         let finish = answer.get("interact").and_then(|v| v.as_object()).and_then(|doc| doc.get("finish")).and_then(as_str).unwrap_or("");
         if finish.is_empty() {
             return Err(fail("protocol", "the grant response has no interaction finish nonce"));
@@ -567,6 +614,7 @@ impl Client {
         let item = Pending {
             id: crate::codec::b64url(&id),
             client_nonce: client_nonce.to_string(),
+            push_token: push_token.to_string(),
             server_nonce: finish.to_string(),
             continuation: cont,
             continue_not_before: now + wait * 1000.0,
@@ -584,6 +632,9 @@ impl Client {
             self.sealed.remove(gone);
         }
         self.sealed.write(&slot, &body, None);
+        if !push_token.is_empty() {
+            state.push.insert(self.sealed.slot("push", push_token), slot.clone());
+        }
         state.pending.insert(slot.clone(), item.created_at);
         state.order.push_back(slot);
         // Past the cap the OLDEST grant in progress goes, never an arbitrary one: a HashMap's
@@ -599,48 +650,60 @@ impl Client {
             let State { order, pending, .. } = &mut *state;
             order.retain(|id| pending.contains_key(id));
         }
+        if state.push.len() > MAX_PENDING {
+            let State { push, pending, .. } = &mut *state;
+            push.retain(|_, slot| pending.contains_key(slot));
+        }
         Ok(item)
     }
 
-    fn match_pending(&self, digest: &str, interact_ref: &str, allowed: Option<&[String]>, use_allow: bool) -> Result<Pending, Error> {
-        let mut state = self.state.lock().unwrap();
-        if state.used.iter().any(|item| item == digest) {
-            return Err(fail("validation", "this interaction finish was already used"));
-        }
-        let now = now_ms();
-        let mut found = None;
-        let slots: Vec<String> = match (use_allow, allowed) {
-            // Only the grants this browser started: their slots, not every one.
-            (true, Some(ids)) => ids.iter().map(|id| self.sealed.slot("pending", id)).filter(|slot| state.pending.contains_key(slot)).collect(),
-            (true, None) => Vec::new(),
-            (false, _) => state.pending.keys().cloned().collect(),
+    // Three steps, so no grant in progress is opened under the lock: the
+    // candidates are chosen under it, compared outside it, and the match is
+    // claimed under it again (the one-time rule: the hash is recorded and the
+    // grant removed in that one critical section, #47).
+    fn match_pending(&self, digest: &str, interact_ref: &str, select: Select<'_>) -> Result<Pending, Error> {
+        let (slots, use_allow) = {
+            let state = self.state.lock().unwrap();
+            if state.used.iter().any(|item| item == digest) {
+                return Err(fail("validation", "this interaction finish was already used"));
+            }
+            match select {
+                // Only the grants this browser started: their slots, not every one.
+                Select::Allowed(ids) => (ids.iter().map(|id| self.sealed.slot("pending", id)).filter(|slot| state.pending.contains_key(slot)).collect::<Vec<_>>(), true),
+                Select::Push(token_slot) => (state.push.get(&token_slot).filter(|slot| state.pending.contains_key(*slot)).cloned().into_iter().collect(), true),
+                Select::All => (state.pending.keys().cloned().collect(), false),
+            }
         };
+        let mut found = None;
+        let mut unreadable = Vec::new();
         for slot in slots {
             let Some(item) = self.sealed.peek(&slot).and_then(|opened| serde_json::from_slice::<Pending>(&opened.body).ok()) else {
-                state.pending.remove(&slot);
+                unreadable.push(slot);
                 continue;
             };
             let expected = interaction_hash_with(&self.config.hash_method, &item.client_nonce, &item.server_nonce, interact_ref, &item.grant_endpoint)?;
-            if !timing_eq(digest, &expected) {
-                continue;
+            if timing_eq(digest, &expected) {
+                found = Some((slot, item));
+                break;
             }
-            if now - item.created_at > self.config.transaction_ttl_sec * 1000.0 {
-                state.pending.remove(&slot);
-                self.sealed.remove(&slot);
-                return Err(fail("validation", "the approval took too long; start again"));
-            }
-            found = Some((slot, item));
-            break;
         }
-        let Some(found) = found else {
+        let mut state = self.state.lock().unwrap();
+        for slot in &unreadable {
+            state.pending.remove(slot);
+        }
+        let Some((slot, found)) = found else {
             return Err(fail("validation", if use_allow { "this finish is not a sign-in this browser started" } else { "the interaction hash matches no grant in progress" }));
         };
-        // The match, the removal of the grant in progress and the record of the hash are ONE
-        // critical section. Released between them, two finishes of the same interaction both
-        // matched and both continued the grant (#47).
-        let (slot, found) = found;
-        state.pending.remove(&slot);
+        if state.used.iter().any(|item| item == digest) || state.pending.remove(&slot).is_none() {
+            return Err(fail("validation", "this interaction finish was already used"));
+        }
         self.sealed.remove(&slot);
+        if !found.push_token.is_empty() {
+            state.push.remove(&self.sealed.slot("push", &found.push_token));
+        }
+        if now_ms() - found.created_at > self.config.transaction_ttl_sec * 1000.0 {
+            return Err(fail("validation", "the approval took too long; start again"));
+        }
         state.used.push_back(digest.to_string());
         while state.used.len() > MAX_USED {
             state.used.pop_front();

@@ -333,14 +333,12 @@ fn polls_with_the_gnap_token_and_acknowledges() {
     );
     deliver(&state, Events::CREDENTIAL_CHANGE, json!({"format": "iss_sub", "iss": iss, "sub": "urn:uuid:bob"}), json!({"credential_type": "password"}), rsa_key(), None, None);
     receiver.poll_once().unwrap();
-    // credential-change ends the person's sign-ins too since #90: the grant was
-    // issued on the credential that changed.
-    assert_eq!(ended.lock().unwrap().clone(), vec![vec!["L-a1".to_string()], vec!["L-b1".to_string()]]);
+    assert_eq!(ended.lock().unwrap().clone(), vec![vec!["L-a1".to_string()]]);
     let seen = seen.lock().unwrap().clone();
     assert_eq!(seen.len(), 2);
     assert!(seen[0].ended);
     assert_eq!(seen[1].event_type, Events::CREDENTIAL_CHANGE);
-    assert!(seen[1].ended);
+    assert!(!seen[1].ended);
     let poll = signed.lock().unwrap().iter().find(|item| item.1.contains("/ssf/poll/")).cloned().unwrap();
     assert_eq!(poll.0, "POST");
     assert!(poll.2.contains("maxEvents"));
@@ -776,7 +774,8 @@ fn without_on_unauthorized_a_401_is_a_failed_poll() {
 }
 
 /// Every event of `default_ending_events` ends exactly the sign-ins of the
-/// person it names (#90), and an event that is not on the list ends nothing.
+/// person it names (#90), an event that is not on the list ends nothing, and
+/// one an application adds to `end_on` ends that person's sign-ins too.
 #[test]
 fn each_revoking_event_ends_exactly_the_persons_sign_ins() {
     warm_keys();
@@ -807,5 +806,22 @@ fn each_revoking_event_ends_exactly_the_persons_sign_ins() {
     receiver.poll_once().unwrap();
     assert!(ended.lock().unwrap().is_empty());
     assert!(receiver.tracked_sessions().iter().any(|one| one.local_id == "kept-1"));
+    receiver.stop();
+    assert!(!crate::default_ending_events().contains(&Events::CREDENTIAL_CHANGE.to_string()), "the default list is unchanged");
+    let ended = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ended_cb = ended.clone();
+    let mut opt = ReceiverOpt::new(base.clone(), Arc::new(move |ids, _event| ended_cb.lock().unwrap().extend(ids.iter().cloned())));
+    opt.poll_interval_ms = 60_000;
+    opt.add_subjects = false;
+    opt.headers = Some(Arc::new(|_m, _u, _b| vec![("authorization".into(), "GNAP app-token".into())]));
+    let mut end_on = crate::default_ending_events();
+    end_on.extend([Events::CREDENTIAL_CHANGE, Events::TOKEN_CLAIMS_CHANGE, Events::IDENTIFIER_CHANGED].map(str::to_string));
+    opt.end_on = Some(end_on);
+    let receiver = SignalsReceiver::new(opt).unwrap();
+    receiver.start().unwrap();
+    receiver.track(sign_in("opted-1", "opted"));
+    deliver(&state, Events::CREDENTIAL_CHANGE, json!({"format": "iss_sub", "iss": base, "sub": "opted"}), json!({}), rsa_key(), None, None);
+    receiver.poll_once().unwrap();
+    assert_eq!(ended.lock().unwrap().clone(), vec!["opted-1".to_string()]);
     receiver.stop();
 }

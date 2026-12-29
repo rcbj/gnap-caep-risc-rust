@@ -12,7 +12,7 @@ let done = client.finish_redirect(query, &[started.pending.as_ref().unwrap().id.
 
 ## Token and grant state (#90)
 
-`src/token_cache.rs` is shared word for word with oidc-caep-risc-rust, wsfed-caep-rust and saml2-sp-rust; change all four together. `Client::sealed` holds the grants in progress (`State::pending` keeps only slot → started-at), `Client::rotated` holds the one-minute memo of a rotation, and `rotations` makes `rotate` single-flight per manage token. The receiver's `Index` is a `SealedIndex` with facets `person`, `email`, `idp_session` and `grant`. `default_ending_events` added `credential-change`, `token-claims-change` and `identifier-changed`. `docs/token-cache.md` is the contract. Key proofs are unchanged, and nothing here needs configuration.
+`src/token_cache.rs` is shared word for word with oidc-caep-risc-rust, wsfed-caep-rust and saml2-sp-rust; change all four together. `Client::sealed` holds the grants in progress (`State::pending` keeps only slot → started-at), `Client::rotated` holds the one-minute memo of a rotation, and `rotations` makes `rotate` single-flight per manage token. The receiver's `Index` is a `SealedIndex` with facets `person`, `email`, `idp_session` and `grant`. `default_ending_events` is unchanged (backwards compatibility); the extra events are an `end_on` opt-in. `docs/token-cache.md` is the contract. Key proofs are unchanged, and nothing here needs configuration.
 
 ## Tests
 

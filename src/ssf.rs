@@ -66,11 +66,10 @@ fn default_events() -> Vec<String> {
     .collect()
 }
 
-/// The events that end the sign-ins they are about (`ReceiverOpt::end_on`).
-/// `credential-change`, `token-claims-change` and `identifier-changed` are
-/// here too (#90): the grant a sign-in holds was issued on what changed, so
-/// the application drops it and the person signs in, or the grant is
-/// requested, again.
+/// The events that end the sign-ins they are about when `ReceiverOpt::end_on`
+/// is not given. Unchanged by #90, for backwards compatibility: an
+/// application that wants `credential-change`, `token-claims-change` or
+/// `identifier-changed` to end sign-ins too adds them to `end_on`.
 pub fn default_ending_events() -> Vec<String> {
     default_ending()
 }
@@ -78,13 +77,10 @@ pub fn default_ending_events() -> Vec<String> {
 fn default_ending() -> Vec<String> {
     [
         Events::SESSION_REVOKED,
-        Events::CREDENTIAL_CHANGE,
-        Events::TOKEN_CLAIMS_CHANGE,
         Events::ACCOUNT_DISABLED,
         Events::ACCOUNT_PURGED,
         Events::CREDENTIAL_COMPROMISE,
         Events::SESSIONS_REVOKED,
-        Events::IDENTIFIER_CHANGED,
     ]
     .into_iter()
     .map(str::to_string)

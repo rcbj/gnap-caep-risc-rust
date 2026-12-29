@@ -38,13 +38,13 @@ A GNAP rotation (`rotate`, and `ensure_fresh` within 60 seconds of expiry) inval
 | Event | What ends |
 |---|---|
 | CAEP `session-revoked` | The provider session, or the GNAP grant (`gnap-grant:<id>`), that it names. Otherwise every sign-in of the person |
-| CAEP `credential-change`, `token-claims-change` | Every sign-in of the person. New in this release |
 | RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise` | Every sign-in of the person |
-| RISC `identifier-changed` | Every sign-in of the person. New in this release, and acted on when the stream delivers it |
+
+An application that wants `credential-change`, `token-claims-change` or `identifier-changed` to end sign-ins as well adds them to `end_on`. The default list is unchanged, so an upgrade ends nothing it did not end before. The session index has no idle timeout. A record ends at its own expiry, as before.
 
 ## A grant cache of the application's own
 
-An application that keeps grants for many sessions can use the same building blocks. `SealedCache` takes a `CacheBackend`: `MemoryBackend`, or your Redis or SQL store with an optional `compare_and_set`. It also takes a `CacheKeyProvider`: `MemoryKeyProvider`, `StaticKeyProvider` for several processes with rotation by `kid`, or your KMS. `Lifetimes` sets the idle and absolute limits (24 hours and 30 days by default, `0` for off). This crate never depends on a KMS or store SDK.
+An application that keeps grants for many sessions can use the same building blocks. `SealedCache` takes a `CacheBackend`: `MemoryBackend`, or your Redis or SQL store with an optional `compare_and_set`. It also takes a `CacheKeyProvider`: `MemoryKeyProvider`, `StaticKeyProvider` for several processes with rotation by `kid`, or your KMS. `by_id` answers `Ok(None)` for an unknown `kid` and `Err` when the KMS is down. Either is a miss that keeps the entry; only a malformed or unauthenticated entry is deleted. Each entry carries a random generation, and the version a read reports combines it with your store's version. So a compare-and-set cannot land on an entry that was deleted and created again, even in a store whose versions restart at 1. `Lifetimes` sets the idle and absolute limits (24 hours and 30 days by default, `0` for off). This crate never depends on a KMS or store SDK.
 
 ## Wiping
 

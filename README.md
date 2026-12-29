@@ -24,7 +24,7 @@ let started = client.request_grant()?;
 let done = client.finish_redirect(query, &[started.pending.as_ref().unwrap().id.clone()])?;
 ```
 
-`request_grant` returns a redirect and a pending grant. `finish_redirect` checks the interaction hash against grants this process started, then continues the grant with the key proof. Pass the pending ids this browser was given.
+`request_grant` returns a redirect and a pending grant. `finish_redirect` checks the interaction hash against grants this process started, then continues the grant with the key proof. Pass the pending ids this browser was given. A pending id is 32 random bytes (base64url) and is independent of the interaction nonce, which stays inside the library.
 
 `Client::resolve` loads the same document without starting a grant.
 
@@ -67,7 +67,7 @@ The receiver tells the transmitter which people it cares about (SSF 1.0 §8.1.3.
 
 ## Token and grant state
 
-The grants in progress and the receiver's followed sign-ins are sealed in memory (AES-256-GCM under a random key held only in this process, in slots that are HMACs of their ids). Concurrent rotations of one grant rotate once. `Debug` never prints a token. `credential-change`, `token-claims-change` and `identifier-changed` now end sign-ins too. Nothing new needs configuring. Every default and option is in [Token and grant state security](docs/token-cache.md).
+The grants in progress and the receiver's followed sign-ins are sealed in memory (AES-256-GCM under a random key held only in this process, in slots that are HMACs of their ids). Concurrent rotations of one grant rotate once. `Debug` never prints a token. The events that end sign-ins by default are unchanged. Nothing new needs configuring. Every default and option is in [Token and grant state security](docs/token-cache.md).
 
 ## Signature and encryption algorithms
 

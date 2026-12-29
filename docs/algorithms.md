@@ -4,11 +4,20 @@ title: Signature and encryption algorithms
 
 # Signature and encryption algorithms
 
+## Which library does the work
+
+Every JWS algorithm has one row in `src/cryptotable.rs`, naming its provider:
+
+- **josekit** 0.11.1 (MIT OR Apache-2.0, on its RustCrypto backends, never OpenSSL) parses and serializes every compact JWS (the SETs and `id_token` assertions verified, the `jwsd` and `jws` proofs signed) and does the cryptography of the classical rows: `RS256`/`384`/`512`, `PS256`/`384`/`512`, `ES256`/`384`/`512`, `ES256K`, `EdDSA` (Ed25519 and Ed448), verified and signed. The `httpsig` signature value (RFC 9421) comes from the same signer.
+- **This crate's own code** (`src/sigalg.rs`, `src/sigsign.rs`), behind josekit's `JwsVerifier` and `JwsSigner` traits (`src/joseprovider.rs`), does what josekit does not have yet: `Ed25519` by that name (RFC 9864; josekit knows only `EdDSA`), ML-DSA, SLH-DSA and the composite ML-DSA algorithms.
+
+When josekit gains one of the second group, its row moves and nothing else changes. The policy (which algorithms are accepted, which keys may be tried, RSA of 2048 bits or more, the refusals) is applied above both providers and is the same for either.
+
 ## Signature algorithms
 
 ### Verified
 
-`src/sigalg.rs` verifies every signature iya-sts can put on what this library receives: the Security Event Tokens of the Shared Signals stream (`SignalsReceiver`) and the `id_token` assertion in a GNAP subject. Both go through `verify_compact` (`src/ssf.rs`), which accepts exactly the algorithms in `JWS_ALGORITHMS` (`sigalg::JWS_ASYMMETRIC`):
+josekit and `src/sigalg.rs` (as [the table](#which-library-does-the-work) says) verify every signature iya-sts can put on what this library receives: the Security Event Tokens of the Shared Signals stream (`SignalsReceiver`) and the `id_token` assertion in a GNAP subject. Both go through `verify_compact` (`src/ssf.rs`), which accepts exactly the algorithms in `JWS_ALGORITHMS` (`sigalg::JWS_ASYMMETRIC`):
 
 | Algorithm | Kind | Verified on | Notes |
 |---|---|---|---|
@@ -40,12 +49,12 @@ title: Signature and encryption algorithms
 - **Composites** (draft-ietf-jose-pq-composite-sigs): both halves must verify, over `M' = Prefix || Label || 0x00 || PH(M)`. The ECDSA composites read both drafts' encodings: -07's `0x04 || x || y` key and DER signature, and -03's `x || y` key and `r || s` signature. `ML-DSA-65-Ed25519` and `ML-DSA-87-Ed448` are -03 names. Only `ML-DSA-44`, `ML-DSA-65` and `ML-DSA-87` are registered JOSE names (RFC 9964); the SLH-DSA and composite names are draft names.
 - **Keys:** chosen by the header's `kid`; with no `kid`, every published key that fits is tried. A key must fit the algorithm: its `kty`, an `EC` key's `crv`, an `OKP` key's `crv`, an `AKP` key's `alg`, and a key's own `alg` and `use`, when present, must agree. RSA keys under 2048 bits (`RSA_MIN_BITS`) are refused. ECDSA accepts a low or a high `s`, as plain ECDSA does. The SET receiver fetches the JWKS once more when no key fits or none verifies.
 - **Refused:** `none`, `HS256`/`HS384`/`HS512`, the RFC 9864 names `Ed448` and `ESP256` (iya-sts uses those only in COSE) and every other name not in the table, and a header with `crit`.
-- **Runtime:** the RustCrypto crates, all MIT OR Apache-2.0: `rsa` 0.10, `p256`/`p384`/`p521`/`k256` 0.14, `ml-dsa` 0.1.3, `slh-dsa` 0.2.0, `shake` 0.1 (the SHAKE256 pre-hash of `ML-DSA-87-Ed448`) and `ed448-goldilocks` pinned `=0.14.0-pre.15` (a pre-release, but the only Ed448 crate on the `signature` 3 generation); Ed25519 is `ed25519-dalek` 3 (BSD-3-Clause). Rust edition 2021. The minimum supported Rust version is 1.88 (`rust-version` in `Cargo.toml`): `sha2` 0.11 and the `icu_*` 2.4 crates under `url` need it. The test image is `rust:1-bookworm`.
+- **Runtime:** josekit 0.11.1 (MIT OR Apache-2.0) for the rows above, and the RustCrypto crates, all MIT OR Apache-2.0: `rsa` 0.10, `p256`/`p384`/`p521`/`k256` 0.14, `ml-dsa` 0.1.3, `slh-dsa` 0.2.0, `shake` 0.1 (the SHAKE256 pre-hash of `ML-DSA-87-Ed448`) and `ed448-goldilocks` pinned `=0.14.0-pre.15` (a pre-release, but the only Ed448 crate on the `signature` 3 generation); Ed25519 is `ed25519-dalek` 3 (BSD-3-Clause). Rust edition 2021. The minimum supported Rust version is 1.88 (`rust-version` in `Cargo.toml`): `sha2` 0.11 and the `icu_*` 2.4 crates under `url` need it. The test image is `rust:1-bookworm`.
 - **Interop:** `src/tests/sig_interop.rs` runs every vector in `src/tests/sig_interop/` (made by iya-sts's own signer) through `verify_compact`: every valid one verifies, every invalid one is refused, and `every_listed_algorithm_has_a_vector_that_verifies` fails if an algorithm in `JWS_ALGORITHMS` has no passing vector (`Ed25519` as an `alg` is signed in the test, because iya-sts never emits it).
 
 ### Signed by the library
 
-Read from the code. The library holds one key of its own, the GNAP client instance key (`privateKey`, with `certificate` for `mtls`), and signs every GNAP request with it (`src/keys.rs` `sign` on `src/sigsign.rs`, the same signer as oidc-caep-risc-rust and saml2-sp-rust); with the `pep` Cargo feature it also runs the embedded PEP, which holds a second key. Nothing else is signed: the library makes no client assertion, request object or DPoP proof for GNAP. No Cargo feature changes the list.
+Read from the code. The library holds one key of its own, the GNAP client instance key (`privateKey`, with `certificate` for `mtls`), and signs every GNAP request with it (`src/keys.rs` `sign` and `sign_compact`, through josekit for the classical algorithms and `src/sigsign.rs` for the others, the same signer as oidc-caep-risc-rust and saml2-sp-rust); with the `pep` Cargo feature it also runs the embedded PEP, which holds a second key. Nothing else is signed: the library makes no client assertion, request object or DPoP proof for GNAP. No Cargo feature changes the list.
 
 **Algorithms offered** for `httpsig`, `jwsd` and `jws` (`SIGNING_ALGORITHMS`): `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512`, `ES256K`, `EdDSA` (Ed25519 or Ed448), `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`, `SLH-DSA-SHA2-128s`, `SLH-DSA-SHAKE-128s`, `ML-DSA-44-ES256`, `ML-DSA-65-ES256`, `ML-DSA-65-ES384`, `ML-DSA-87-ES384` (draft -07 encoding), `ML-DSA-44-Ed25519`, `ML-DSA-65-Ed25519`, `ML-DSA-87-Ed448`. The wire format is the JWS one (SPEC.md section 1): ECDSA `r || s`; ML-DSA and SLH-DSA pure, empty context, hedged; composites over M' with both halves. **Post-quantum GNAP proofs are pending rcbj/iya-sts#2709:** the library signs them and verifies them itself, but iya-sts refuses every post-quantum GNAP key proof (a pure ML-DSA key's signatures fail, a composite AKP key is refused) until that issue is fixed. Keep a classical key (the default `ES256`) for iya-sts until then.
 

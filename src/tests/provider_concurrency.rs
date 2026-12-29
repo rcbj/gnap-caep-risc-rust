@@ -30,7 +30,7 @@ fn keys_of(vector: &Value) -> Vec<Map<String, Value>> {
 
 #[test]
 fn standard_and_iya_algorithms_sign_and_verify_in_parallel() {
-    let vectors: Vec<Value> = ["ES256", "RS256", "EdDSA", "ML-DSA-44", "ML-DSA-65-ES256"].iter().map(|alg| load(&format!("jws/{alg}.json"))).collect();
+    let vectors: Vec<Value> = ["ES256", "RS256", "EdDSA-ed25519", "ML-DSA-44", "ML-DSA-65-ES256-draft07"].iter().map(|alg| load(&format!("jws/{alg}.json"))).collect();
     let keys: Vec<ClientKey> = ["ES256", "PS256", "ML-DSA-44"]
         .iter()
         .map(|alg| load_client_key_with(&test_key(alg).to_pkcs8_pem(), "", "jws", alg).unwrap_or_else(|e| panic!("{alg}: {}", e.message)))

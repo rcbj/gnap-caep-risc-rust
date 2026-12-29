@@ -11,9 +11,11 @@ use crate::subject::{person_from, IdCheck, Person};
 use crate::urlutil::{href, is_loopback, origin, well_known};
 use rand::Rng;
 use serde_json::{Map, Value};
+use crate::token_cache::{redact, Lifetimes, MemoryBackend, MemoryKeyProvider, SealedCache};
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -22,7 +24,7 @@ const MAX_USED: usize = 1000;
 
 const FRONT: &[&str] = &["access_token", "id_token", "token", "value", "continue", "refresh_token"];
 
-#[derive(Clone, Debug)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Pending {
     pub id: String,
     pub client_nonce: String,
@@ -34,7 +36,7 @@ pub struct Pending {
     pub expected_sub: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Grant {
     pub access_token: String,
     pub bearer: bool,
@@ -46,6 +48,40 @@ pub struct Grant {
     pub instance_id: Option<String>,
     pub subject: Option<Person>,
     pub grant_id: Option<String>,
+}
+
+/// The nonces and the continuation token are redacted.
+impl fmt::Debug for Pending {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pending")
+            .field("id", &redact(&self.id))
+            .field("client_nonce", &redact(&self.client_nonce))
+            .field("server_nonce", &redact(&self.server_nonce))
+            .field("continuation", &self.continuation)
+            .field("continue_not_before", &self.continue_not_before)
+            .field("grant_endpoint", &self.grant_endpoint)
+            .field("created_at", &self.created_at)
+            .field("expected_sub", &self.expected_sub)
+            .finish()
+    }
+}
+
+/// The access token and the manage and continuation tokens are redacted.
+impl fmt::Debug for Grant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Grant")
+            .field("access_token", &redact(&self.access_token))
+            .field("bearer", &self.bearer)
+            .field("access", &self.access)
+            .field("expires_in", &self.expires_in)
+            .field("expires_at", &self.expires_at)
+            .field("manage", &self.manage)
+            .field("continuation", &self.continuation)
+            .field("instance_id", &self.instance_id)
+            .field("subject", &self.subject.as_ref().map(|person| &person.sub))
+            .field("grant_id", &self.grant_id)
+            .finish()
+    }
 }
 
 pub struct GrantResult {
@@ -64,8 +100,11 @@ struct State {
     sub_ids: Vec<String>,
     assertions: Vec<String>,
     jwks: Option<Vec<Map<String, Value>>>,
-    pending: HashMap<String, Pending>,
-    /// The ids of `pending` in the order they were started (ids no longer
+    /// The grants in progress: slot (an HMAC of the id) to when it started.
+    /// Each one itself is sealed in `Client::sealed` (AES-256-GCM under a
+    /// key generated for this client and held only in memory).
+    pending: HashMap<String, f64>,
+    /// The slots of `pending` in the order they were started (slots no longer
     /// pending are skipped), so the oldest is the one evicted.
     order: VecDeque<String>,
     used: VecDeque<String>,
@@ -82,7 +121,25 @@ const REVOKED_REMEMBERED: usize = 10_000;
 pub struct Client {
     pub config: Config,
     state: Mutex<State>,
+    /// The grants in progress, sealed (see `State::pending`), and the grants
+    /// a rotation just returned, by an HMAC of the manage token they were
+    /// rotated with, for a minute (see `rotate`).
+    sealed: SealedCache,
+    rotated: SealedCache,
+    /// One rotation at a time per manage token (see `rotate`).
+    rotations: Mutex<HashMap<String, Arc<RotationFlight>>>,
 }
+
+/// A rotation in flight: the callers that wait for it read its answer here.
+#[derive(Default)]
+struct RotationFlight {
+    answer: Mutex<Option<Result<Grant, Error>>>,
+    done: Condvar,
+}
+
+/// How long a rotated grant is remembered for a caller that still holds the
+/// grant from before the rotation.
+const ROTATED_REMEMBERED_SEC: u64 = 60;
 
 impl Client {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, Error> {
@@ -124,6 +181,9 @@ impl Client {
                 #[cfg(feature = "pep")]
                 revoked: VecDeque::new(),
             }),
+            sealed: SealedCache::new("gnap-caep-risc/pending", Arc::new(MemoryBackend::new(MAX_PENDING * 2, 0)), Arc::new(MemoryKeyProvider::new()), Lifetimes { idle_sec: 0, absolute_sec: 0 }),
+            rotated: SealedCache::new("gnap-caep-risc/rotated", Arc::new(MemoryBackend::new(MAX_PENDING, ROTATED_REMEMBERED_SEC)), Arc::new(MemoryKeyProvider::new()), Lifetimes { idle_sec: 0, absolute_sec: ROTATED_REMEMBERED_SEC }),
+            rotations: Mutex::new(HashMap::new()),
         }
     }
 
@@ -276,8 +336,52 @@ impl Client {
         http::send(url, method, &pairs, body, &self.tls(), "protocol")
     }
 
+    /// Rotates the access token through its manage URI. Concurrent calls for
+    /// one grant rotate ONCE: the first caller rotates and the others wait for
+    /// and get its answer (a GNAP rotation invalidates the token it was made
+    /// with, so a second rotation with the same token would be refused). A
+    /// caller arriving within a minute after, still holding the grant from
+    /// before, gets the rotated grant too.
     pub fn rotate(&self, grant: &Grant) -> Result<Grant, Error> {
         let manage = grant.manage.as_ref().ok_or_else(|| fail("protocol", "this access token has no manage URI"))?;
+        let key = self.rotated.slot("manage", &manage.access_token);
+        let (flight, leader) = {
+            let mut flights = self.rotations.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(remembered) = self.rotated.read(&key).and_then(|opened| serde_json::from_slice::<Grant>(&opened.body).ok()) {
+                return Ok(remembered);
+            }
+            match flights.get(&key) {
+                Some(flight) => (Arc::clone(flight), false),
+                None => {
+                    let flight = Arc::new(RotationFlight::default());
+                    flights.insert(key.clone(), Arc::clone(&flight));
+                    (flight, true)
+                }
+            }
+        };
+        if !leader {
+            let mut answer = flight.answer.lock().unwrap_or_else(|e| e.into_inner());
+            while answer.is_none() {
+                answer = flight.done.wait(answer).unwrap_or_else(|e| e.into_inner());
+            }
+            return answer.clone().unwrap();
+        }
+        let result = self.rotate_once(grant, manage);
+        {
+            let mut flights = self.rotations.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(next) = &result {
+                if let Ok(body) = serde_json::to_vec(next).map(zeroize::Zeroizing::new) {
+                    self.rotated.write(&key, &body, None);
+                }
+            }
+            flights.remove(&key);
+        }
+        *flight.answer.lock().unwrap_or_else(|e| e.into_inner()) = Some(result.clone());
+        flight.done.notify_all();
+        result
+    }
+
+    fn rotate_once(&self, grant: &Grant, manage: &Continuation) -> Result<Grant, Error> {
         self.check_origin(&manage.uri, "manage.uri")?;
         let answer = self.signed_json("POST", &manage.uri, None, Some(&manage.access_token))?;
         if !has_token(answer.as_ref()) {
@@ -463,16 +567,25 @@ impl Client {
             created_at: now,
             expected_sub,
         };
+        let slot = self.sealed.slot("pending", &item.id);
+        let body = zeroize::Zeroizing::new(serde_json::to_vec(&item).map_err(|_| fail("protocol", "the grant in progress could not be kept"))?);
         let mut state = self.state.lock().unwrap();
         let cutoff = now - self.config.transaction_ttl_sec * 1000.0;
-        state.pending.retain(|_, value| value.created_at >= cutoff);
-        state.pending.insert(item.id.clone(), item.clone());
-        state.order.push_back(item.id.clone());
+        let stale: Vec<String> = state.pending.iter().filter(|(_, at)| **at < cutoff).map(|(slot, _)| slot.clone()).collect();
+        for gone in &stale {
+            state.pending.remove(gone);
+            self.sealed.remove(gone);
+        }
+        self.sealed.write(&slot, &body, None);
+        state.pending.insert(slot.clone(), item.created_at);
+        state.order.push_back(slot);
         // Past the cap the OLDEST grant in progress goes, never an arbitrary one: a HashMap's
         // first key is any entry, and evicting it could end the sign-in a person just started.
         while state.pending.len() > MAX_PENDING {
             let Some(oldest) = state.order.pop_front() else { break };
-            state.pending.remove(&oldest);
+            if state.pending.remove(&oldest).is_some() {
+                self.sealed.remove(&oldest);
+            }
         }
         // Ids finished or expired stay in `order` until they reach the front; keep it bounded.
         if state.order.len() > MAX_PENDING * 2 {
@@ -489,20 +602,27 @@ impl Client {
         }
         let now = now_ms();
         let mut found = None;
-        for item in state.pending.values() {
-            if use_allow && allowed.map(|ids| !ids.iter().any(|id| id == &item.id)).unwrap_or(true) {
+        let slots: Vec<String> = match (use_allow, allowed) {
+            // Only the grants this browser started: their slots, not every one.
+            (true, Some(ids)) => ids.iter().map(|id| self.sealed.slot("pending", id)).filter(|slot| state.pending.contains_key(slot)).collect(),
+            (true, None) => Vec::new(),
+            (false, _) => state.pending.keys().cloned().collect(),
+        };
+        for slot in slots {
+            let Some(item) = self.sealed.peek(&slot).and_then(|opened| serde_json::from_slice::<Pending>(&opened.body).ok()) else {
+                state.pending.remove(&slot);
                 continue;
-            }
+            };
             let expected = interaction_hash_with(&self.config.hash_method, &item.client_nonce, &item.server_nonce, interact_ref, &item.grant_endpoint)?;
             if !timing_eq(digest, &expected) {
                 continue;
             }
             if now - item.created_at > self.config.transaction_ttl_sec * 1000.0 {
-                let id = item.id.clone();
-                state.pending.remove(&id);
+                state.pending.remove(&slot);
+                self.sealed.remove(&slot);
                 return Err(fail("validation", "the approval took too long; start again"));
             }
-            found = Some(item.clone());
+            found = Some((slot, item));
             break;
         }
         let Some(found) = found else {
@@ -511,7 +631,9 @@ impl Client {
         // The match, the removal of the grant in progress and the record of the hash are ONE
         // critical section. Released between them, two finishes of the same interaction both
         // matched and both continued the grant (#47).
-        state.pending.remove(&found.id);
+        let (slot, found) = found;
+        state.pending.remove(&slot);
+        self.sealed.remove(&slot);
         state.used.push_back(digest.to_string());
         while state.used.len() > MAX_USED {
             state.used.pop_front();

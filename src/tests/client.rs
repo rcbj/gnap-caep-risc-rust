@@ -872,3 +872,56 @@ fn concurrency_the_shared_types_are_send_and_sync() {
     shared::<Client>();
     shared::<crate::SignalsReceiver>();
 }
+
+// ---- the token cache (#90): sealed grants in progress, one rotation, redaction ----
+
+/// A finished sign-in, through the redirect, for `iref`.
+fn signed_in(gnap: &Client, stub: &Stub, iref: &str) -> crate::Grant {
+    let (result, request) = started(gnap, stub);
+    let query = finish_query(stub, &request, iref);
+    gnap.finish_redirect(query, &[result.pending.as_ref().unwrap().id.as_str()]).unwrap().grant
+}
+
+#[test]
+fn concurrency_concurrent_rotations_of_one_grant_rotate_once() {
+    let stub = start_server();
+    let gnap = Arc::new(client(&stub, "httpsig"));
+    let grant = signed_in(&gnap, &stub, "rotate-once");
+    let before = stub.seen.lock().unwrap().iter().filter(|c| c.url == "/token/grant-9").count();
+    let (g, held) = (gnap.clone(), grant.clone());
+    let answers = together(8, move |_| g.rotate(&held).map(|next| next.access_token));
+    assert!(answers.iter().all(|a| a.as_deref() == Ok("access-2")), "{answers:?}");
+    let after = stub.seen.lock().unwrap().iter().filter(|c| c.url == "/token/grant-9").count();
+    assert_eq!(after - before, 1, "eight callers, one rotation");
+    // A caller still holding the grant from before gets the rotated one.
+    assert_eq!(gnap.rotate(&grant).unwrap().access_token, "access-2");
+    assert_eq!(stub.seen.lock().unwrap().iter().filter(|c| c.url == "/token/grant-9").count(), after);
+}
+
+#[test]
+fn grants_in_progress_and_tokens_are_never_printed() {
+    let stub = start_server();
+    let gnap = client(&stub, "httpsig");
+    let started = gnap.request_grant().unwrap();
+    let pending = started.pending.unwrap();
+    let printed = format!("{pending:?}");
+    for secret in [&pending.client_nonce, &pending.continuation.access_token] {
+        assert!(!printed.contains(secret.as_str()), "{printed}");
+    }
+    let grant = signed_in(&gnap, &stub, "printed");
+    let printed = format!("{grant:?}");
+    for secret in [&grant.access_token, &grant.manage.as_ref().unwrap().access_token, &grant.continuation.as_ref().unwrap().access_token] {
+        assert!(!printed.contains(secret.as_str()), "{printed}");
+    }
+    assert!(printed.contains("[redacted]"));
+}
+
+#[test]
+fn the_default_client_works_with_every_opt_in_off() {
+    // No key provider, no shared store, no receiver: start, finish, rotate, revoke.
+    let stub = start_server();
+    let gnap = client(&stub, "httpsig");
+    let grant = signed_in(&gnap, &stub, "defaults");
+    let next = gnap.rotate(&grant).unwrap();
+    gnap.revoke(&next).unwrap();
+}

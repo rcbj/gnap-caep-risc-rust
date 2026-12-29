@@ -7,7 +7,7 @@ use crate::ssf::verify_compact;
 use serde_json::{Map, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Person {
     pub sub: String,
     pub claims: Map<String, Value>,

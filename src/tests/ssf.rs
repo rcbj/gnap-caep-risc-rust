@@ -333,12 +333,14 @@ fn polls_with_the_gnap_token_and_acknowledges() {
     );
     deliver(&state, Events::CREDENTIAL_CHANGE, json!({"format": "iss_sub", "iss": iss, "sub": "urn:uuid:bob"}), json!({"credential_type": "password"}), rsa_key(), None, None);
     receiver.poll_once().unwrap();
-    assert_eq!(ended.lock().unwrap().clone(), vec![vec!["L-a1".to_string()]]);
+    // credential-change ends the person's sign-ins too since #90: the grant was
+    // issued on the credential that changed.
+    assert_eq!(ended.lock().unwrap().clone(), vec![vec!["L-a1".to_string()], vec!["L-b1".to_string()]]);
     let seen = seen.lock().unwrap().clone();
     assert_eq!(seen.len(), 2);
     assert!(seen[0].ended);
     assert_eq!(seen[1].event_type, Events::CREDENTIAL_CHANGE);
-    assert!(!seen[1].ended);
+    assert!(seen[1].ended);
     let poll = signed.lock().unwrap().iter().find(|item| item.1.contains("/ssf/poll/")).cloned().unwrap();
     assert_eq!(poll.0, "POST");
     assert!(poll.2.contains("maxEvents"));
@@ -771,4 +773,39 @@ fn without_on_unauthorized_a_401_is_a_failed_poll() {
     state.lock().unwrap().valid_token = "GNAP another".into();
     let err = receiver.poll_once().must_err();
     assert!(err.to_string().contains("401"), "{err}");
+}
+
+/// Every event of `default_ending_events` ends exactly the sign-ins of the
+/// person it names (#90), and an event that is not on the list ends nothing.
+#[test]
+fn each_revoking_event_ends_exactly_the_persons_sign_ins() {
+    warm_keys();
+    let (_server, state, base) = start_transmitter();
+    let ended = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ended_cb = ended.clone();
+    let mut opt = ReceiverOpt::new(base.clone(), Arc::new(move |ids, _event| ended_cb.lock().unwrap().extend(ids.iter().cloned())));
+    opt.poll_interval_ms = 60_000;
+    opt.add_subjects = false;
+    opt.headers = Some(Arc::new(|_m, _u, _b| vec![("authorization".into(), "GNAP app-token".into())]));
+    let receiver = SignalsReceiver::new(opt).unwrap();
+    receiver.start().unwrap();
+    for (n, kind) in crate::default_ending_events().iter().enumerate() {
+        let person = format!("person-{n}");
+        receiver.track(sign_in(&format!("{person}-1"), &person));
+        receiver.track(sign_in(&format!("{person}-2"), &person));
+        receiver.track(sign_in(&format!("bystander-{n}"), &format!("bystander-{n}")));
+        ended.lock().unwrap().clear();
+        deliver(&state, kind, json!({"format": "iss_sub", "iss": base, "sub": person}), json!({}), rsa_key(), None, None);
+        receiver.poll_once().unwrap();
+        let mut gone = ended.lock().unwrap().clone();
+        gone.sort();
+        assert_eq!(gone, vec![format!("{person}-1"), format!("{person}-2")], "{kind}");
+    }
+    ended.lock().unwrap().clear();
+    receiver.track(sign_in("kept-1", "kept"));
+    deliver(&state, Events::ASSURANCE_LEVEL_CHANGE, json!({"format": "iss_sub", "iss": base, "sub": "kept"}), json!({}), rsa_key(), None, None);
+    receiver.poll_once().unwrap();
+    assert!(ended.lock().unwrap().is_empty());
+    assert!(receiver.tracked_sessions().iter().any(|one| one.local_id == "kept-1"));
+    receiver.stop();
 }

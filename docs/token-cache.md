@@ -1,0 +1,51 @@
+---
+title: Token and grant state security
+---
+
+# Token and grant state security
+
+This library holds two kinds of state in the process. It keeps the **grants in progress**: between `request_grant` and the browser's return, each one holds a continuation access token and the interaction nonces. Its Shared Signals receiver keeps the **sign-ins it follows** (`track`). The grants a finished sign-in returns (`Grant`: the access, manage and continuation tokens) are the application's to keep, and the library keeps no cache of them. Everything below is in `src/token_cache.rs`, `src/client.rs` and `src/ssf.rs`. `token_cache.rs` is the same file in the four Rust client libraries (oidc-caep-risc-rust, gnap-caep-risc-rust, saml2-sp-rust, wsfed-caep-rust).
+
+**A fresh install needs nothing new.** With only the required configuration, the library works as it did before. It needs no key, no external store, no KMS and no Shared Signals transmitter.
+
+## Defaults
+
+| Feature | Default | How to change it |
+|---|---|---|
+| Grants in progress sealed in memory | **On**: AES-256-GCM under a random key generated for each `Client` and held only in memory, in slots that are HMACs of the grant id | Nothing to set |
+| The receiver's followed sign-ins sealed | **On**, the same way. They are found by HMACs of the local id, person, email, provider session and grant | Nothing to set |
+| Lifetimes | Unchanged: `transactionTtlSec` for a grant in progress, `expires_at` for a followed sign-in, checked at read | As before |
+| One rotation per grant | **On**: concurrent `rotate`/`ensure_fresh` calls for one grant rotate once. A caller still holding the grant from before gets the rotated one for a minute | Nothing to set |
+| Redaction in `Debug` | **On** for `Grant`, `Pending`, `Continuation` (and so `Error`) and `TrackedSession` | Nothing to set |
+| Wiping keys and plaintext buffers (`zeroize`) | **On** | Nothing to set |
+| Ending sign-ins on Shared Signals events | **On once the application builds a `SignalsReceiver`**. Without a receiver nothing changes | `ReceiverOpt::end_on` |
+| Key providers for a shared store (`StaticKeyProvider`, `CacheKeyProvider`) | **Off**. They are exported for an application that seals a grant cache of its own | Opt-in |
+| Process hardening (no core dumps, locked memory) | **Off** | `token_cache::hardening::disable_core_dumps()`, `lock_memory()` |
+| Key proofs | Unchanged | `key.proof` |
+
+## Sealed entries
+
+An entry is `{"v":1,"kid","nonce","ct"}`, AES-256-GCM from RustCrypto `aes-gcm`, with a fresh 12-byte nonce per write. The additional authenticated data is `iya-token-cache/v1`, the namespace, the hashed slot and the `kid`, each length-prefixed. An entry that does not open is deleted and treated as absent.
+
+## Rotation
+
+A GNAP rotation (`rotate`, and `ensure_fresh` within 60 seconds of expiry) invalidates the token it was made with. Concurrent rotations of one grant are single-flight: the first caller rotates, and the others wait and receive its answer. For a minute afterwards, a caller that still presents the grant from before the rotation receives the rotated grant from a sealed memo keyed by an HMAC of the manage token. Without that memo, the caller would make a second rotation that the server refuses.
+
+## Shared Signals
+
+`default_ending_events()` ends the followed sign-ins of the person an event names, and calls `on_end` so that the application drops their grants:
+
+| Event | What ends |
+|---|---|
+| CAEP `session-revoked` | The provider session, or the GNAP grant (`gnap-grant:<id>`), that it names. Otherwise every sign-in of the person |
+| CAEP `credential-change`, `token-claims-change` | Every sign-in of the person. New in this release |
+| RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise` | Every sign-in of the person |
+| RISC `identifier-changed` | Every sign-in of the person. New in this release, and acted on when the stream delivers it |
+
+## A grant cache of the application's own
+
+An application that keeps grants for many sessions can use the same building blocks. `SealedCache` takes a `CacheBackend`: `MemoryBackend`, or your Redis or SQL store with an optional `compare_and_set`. It also takes a `CacheKeyProvider`: `MemoryKeyProvider`, `StaticKeyProvider` for several processes with rotation by `kid`, or your KMS. `Lifetimes` sets the idle and absolute limits (24 hours and 30 days by default, `0` for off). This crate never depends on a KMS or store SDK.
+
+## Wiping
+
+Keys are `Zeroizing<[u8; 32]>`, and every sealed plaintext is `Zeroizing` too. The `String` fields of `Grant` belong to the application, and the library does not wipe them. The hardening helpers are opt-in, and the library never calls them.

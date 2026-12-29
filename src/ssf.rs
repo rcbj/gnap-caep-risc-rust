@@ -66,13 +66,25 @@ fn default_events() -> Vec<String> {
     .collect()
 }
 
+/// The events that end the sign-ins they are about (`ReceiverOpt::end_on`).
+/// `credential-change`, `token-claims-change` and `identifier-changed` are
+/// here too (#90): the grant a sign-in holds was issued on what changed, so
+/// the application drops it and the person signs in, or the grant is
+/// requested, again.
+pub fn default_ending_events() -> Vec<String> {
+    default_ending()
+}
+
 fn default_ending() -> Vec<String> {
     [
         Events::SESSION_REVOKED,
+        Events::CREDENTIAL_CHANGE,
+        Events::TOKEN_CLAIMS_CHANGE,
         Events::ACCOUNT_DISABLED,
         Events::ACCOUNT_PURGED,
         Events::CREDENTIAL_COMPROMISE,
         Events::SESSIONS_REVOKED,
+        Events::IDENTIFIER_CHANGED,
     ]
     .into_iter()
     .map(str::to_string)
@@ -151,7 +163,7 @@ fn supported_algs() -> String {
     sigalg::listed(JWS_ALGORITHMS)
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct TrackedSession {
     pub local_id: String,
     pub person: Option<String>,
@@ -164,42 +176,78 @@ pub struct TrackedSession {
     pub expires_at: Option<f64>,
 }
 
+/// The local session id (the application's session handle) is redacted.
+impl std::fmt::Debug for TrackedSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrackedSession")
+            .field("local_id", &crate::token_cache::redact(&self.local_id))
+            .field("person", &self.person)
+            .field("email", &self.email)
+            .field("idp_session", &self.idp_session)
+            .field("grant_id", &self.grant_id)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
 /// The prefix iya-sts gives a GNAP grant's id where an event names a
 /// session (`gnap-grant:<id>`), so it is never mistaken for a sign-on
 /// session id of the same bytes.
 pub const GRANT_SESSION_PREFIX: &str = "gnap-grant:";
 
+/// The sign-ins this receiver follows, SEALED (#90): every record is
+/// AES-256-GCM under a key generated for the receiver and held only in
+/// memory, and found by HMACs of its local id, person, email, provider
+/// session and grant, never by the values themselves.
 struct Index {
-    sessions: Vec<TrackedSession>,
-    max: usize,
+    sealed: crate::token_cache::SealedIndex,
 }
 
 impl Index {
+    fn new(max: usize) -> Self {
+        Self { sealed: crate::token_cache::SealedIndex::new("gnap-caep-risc/ssf-sessions", max) }
+    }
+
     fn add(&mut self, session: TrackedSession) {
-        if self.sessions.len() >= self.max && !self.sessions.iter().any(|one| one.local_id == session.local_id) {
-            let now = now_ms();
-            self.sessions.retain(|one| one.expires_at.map(|at| at > now).unwrap_or(true));
-            while self.sessions.len() >= self.max {
-                self.sessions.remove(0);
-            }
-        }
         let email = session.email.as_ref().map(|value| value.to_ascii_lowercase());
         let stored = TrackedSession { email, ..session };
-        if let Some(existing) = self.sessions.iter_mut().find(|one| one.local_id == stored.local_id) {
-            *existing = stored;
-        } else {
-            self.sessions.push(stored);
-        }
+        let facets = [
+            ("person", stored.person.clone().unwrap_or_default()),
+            ("email", stored.email.clone().unwrap_or_default()),
+            ("idp_session", stored.idp_session.clone().unwrap_or_default()),
+            ("grant", stored.grant_id.clone().unwrap_or_default()),
+        ];
+        let refs: Vec<(&str, &str)> = facets.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let record = serde_json::to_value(&stored).unwrap_or(Value::Null);
+        self.sealed.put(&stored.local_id, &record, &refs);
+    }
+
+    fn get(&self, local_id: &str) -> Option<TrackedSession> {
+        self.sealed.get(local_id).and_then(|record| serde_json::from_value(record).ok())
     }
 
     fn remove(&mut self, local_id: &str) {
-        self.sessions.retain(|one| one.local_id != local_id);
+        self.sealed.remove(local_id);
     }
 
-    fn find<F: Fn(&TrackedSession) -> bool>(&mut self, pred: F) -> Vec<String> {
+    /// Every sign-in followed, oldest first (expired ones included).
+    fn all(&self) -> Vec<TrackedSession> {
+        self.sealed.all().into_iter().filter_map(|record| serde_json::from_value(record).ok()).collect()
+    }
+
+    /// The local ids of the unexpired sign-ins with this facet; expired ones are dropped.
+    fn find(&mut self, kind: &str, value: &str) -> Vec<String> {
         let now = now_ms();
-        self.sessions.retain(|one| one.expires_at.map(|at| at > now).unwrap_or(true));
-        self.sessions.iter().filter(|one| pred(one)).map(|one| one.local_id.clone()).collect()
+        let mut out = Vec::new();
+        for record in self.sealed.find(kind, value) {
+            let Ok(session) = serde_json::from_value::<TrackedSession>(record) else { continue };
+            if session.expires_at.is_some_and(|at| at <= now) {
+                self.sealed.remove(&session.local_id);
+                continue;
+            }
+            out.push(session.local_id);
+        }
+        out
     }
 }
 
@@ -474,7 +522,7 @@ impl SignalsReceiver {
                     keys_at: 0.0,
                     ack: Vec::new(),
                     errs: Map::new(),
-                    index: Index { sessions: Vec::new(), max: 100_000 },
+                    index: Index::new(100_000),
                     handlers,
                     added: HashSet::new(),
                 }),
@@ -509,7 +557,7 @@ impl SignalsReceiver {
     pub fn track(&self, session: TrackedSession) {
         let replaced = {
             let mut inner = self.shared.inner.lock().unwrap();
-            let replaced = inner.index.sessions.iter().find(|one| one.local_id == session.local_id).cloned();
+            let replaced = inner.index.get(&session.local_id);
             inner.index.add(session.clone());
             replaced
         };
@@ -524,7 +572,7 @@ impl SignalsReceiver {
     pub fn tracked_sessions(&self) -> Vec<TrackedSession> {
         let inner = self.shared.inner.lock().unwrap();
         let now = now_ms();
-        inner.index.sessions.iter().filter(|one| one.expires_at.map(|at| at > now).unwrap_or(true)).cloned().collect()
+        inner.index.all().into_iter().filter(|one| one.expires_at.map(|at| at > now).unwrap_or(true)).collect()
     }
 
     /// Stops following a local sign-in. When it was the person's last one,
@@ -533,7 +581,7 @@ impl SignalsReceiver {
     pub fn untrack(&self, local_id: &str) {
         let gone = {
             let mut inner = self.shared.inner.lock().unwrap();
-            let gone = inner.index.sessions.iter().find(|one| one.local_id == local_id).cloned();
+            let gone = inner.index.get(local_id);
             inner.index.remove(local_id);
             gone
         };
@@ -601,7 +649,7 @@ impl SignalsReceiver {
             }
         }
         // The people tracked before the stream was known: Add Subject now.
-        let tracked: Vec<TrackedSession> = self.shared.inner.lock().unwrap().index.sessions.clone();
+        let tracked: Vec<TrackedSession> = self.shared.inner.lock().unwrap().index.all();
         for session in &tracked {
             self.shared.subject_added(session);
         }
@@ -1007,7 +1055,7 @@ impl Shared {
                 if event.ended {
                     let gone: Vec<TrackedSession> = {
                         let mut inner = self.inner.lock().unwrap();
-                        let gone = inner.index.sessions.iter().filter(|one| sessions.contains(&one.local_id)).cloned().collect();
+                        let gone = sessions.iter().filter_map(|local_id| inner.index.get(local_id)).collect();
                         for local_id in &sessions {
                             inner.index.remove(local_id);
                         }
@@ -1046,17 +1094,24 @@ impl Shared {
             // The session an event names is a sign-on session at the provider, or a GNAP grant
             // (`gnap-grant:<id>`), which only the sign-ins holding that grant match.
             let grant = idp.strip_prefix(GRANT_SESSION_PREFIX).filter(|id| !id.is_empty());
-            let found = inner.index.find(|session| session.idp_session.as_deref() == Some(idp) || grant.is_some_and(|id| session.grant_id.as_deref() == Some(id)));
+            let mut found = inner.index.find("idp_session", idp);
+            if let Some(id) = grant {
+                for local_id in inner.index.find("grant", id) {
+                    if !found.contains(&local_id) {
+                        found.push(local_id);
+                    }
+                }
+            }
             if !found.is_empty() || kind == Events::SESSION_REVOKED {
                 return found;
             }
         }
         if let Some(person) = subject.get("person").and_then(|v| v.as_str()) {
-            return inner.index.find(|session| session.person.as_deref() == Some(person));
+            return inner.index.find("person", person);
         }
         if let Some(email) = subject.get("email").and_then(|v| v.as_str()) {
             let wanted = email.to_ascii_lowercase();
-            return inner.index.find(|session| session.email.as_deref() == Some(wanted.as_str()));
+            return inner.index.find("email", &wanted);
         }
         Vec::new()
     }
@@ -1119,7 +1174,7 @@ impl Shared {
             let _held = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let tracked = {
                 let inner = self.inner.lock().unwrap();
-                inner.index.sessions.clone()
+                inner.index.all()
             };
             let wanted = tracked.iter().any(|other| self.subject_of_session(other).map(|s| s.to_string()).as_deref() == Some(key.as_str()));
             let added = self.inner.lock().unwrap().added.contains(&key);

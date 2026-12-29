@@ -65,6 +65,10 @@ The receiver tells the transmitter which people it cares about (SSF 1.0 §8.1.3.
 - **Expired sign-ins:** a tracked sign-in that expires without being untracked keeps its person subscribed until another of their sign-ins ends.
 - **The demo:** it tracks every sign-in, not only the first, by the id its session cookie names.
 
+## Token and grant state
+
+The grants in progress and the receiver's followed sign-ins are sealed in memory (AES-256-GCM under a random key held only in this process, in slots that are HMACs of their ids). Concurrent rotations of one grant rotate once. `Debug` never prints a token. `credential-change`, `token-claims-change` and `identifier-changed` now end sign-ins too. Nothing new needs configuring. Every default and option is in [Token and grant state security](docs/token-cache.md).
+
 ## Signature and encryption algorithms
 
 What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).

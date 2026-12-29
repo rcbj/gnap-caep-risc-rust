@@ -890,7 +890,7 @@ fn concurrency_concurrent_rotations_of_one_grant_rotate_once() {
     let before = stub.seen.lock().unwrap().iter().filter(|c| c.url == "/token/grant-9").count();
     let (g, held) = (gnap.clone(), grant.clone());
     let answers = together(8, move |_| g.rotate(&held).map(|next| next.access_token));
-    assert!(answers.iter().all(|a| a.as_deref() == Ok("access-2")), "{answers:?}");
+    assert!(answers.iter().all(|a| a.as_ref().ok().map(String::as_str) == Some("access-2")), "{answers:?}");
     let after = stub.seen.lock().unwrap().iter().filter(|c| c.url == "/token/grant-9").count();
     assert_eq!(after - before, 1, "eight callers, one rotation");
     // A caller still holding the grant from before gets the rotated one.
@@ -908,6 +908,18 @@ fn grants_in_progress_and_tokens_are_never_printed() {
     for secret in [&pending.client_nonce, &pending.continuation.access_token] {
         assert!(!printed.contains(secret.as_str()), "{printed}");
     }
+    // The handle an application keeps is not the nonce of the finish hash.
+    assert_ne!(pending.id, pending.client_nonce);
+    assert_eq!(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&pending.id).unwrap().len(), 32);
+    let sent = stub.seen.lock().unwrap().iter().rev().find(|c| c.method == "POST" && c.url == "/gnap").map(|c| c.body.clone()).unwrap();
+    let request: Value = serde_json::from_str(&sent).unwrap();
+    assert_eq!(request["interact"]["finish"]["nonce"].as_str(), Some(pending.client_nonce.as_str()));
+    assert!(!sent.contains(&pending.id), "the id never goes on the wire");
+    assert!(!printed.contains(&pending.id));
+    // Every public field of the grant in progress, and its Debug output,
+    // leave the nonce out.
+    let public = format!("{} {} {:?} {} {:?}", pending.id, pending.server_nonce, pending.continuation, pending.grant_endpoint, pending.expected_sub);
+    assert!(!public.contains(&pending.client_nonce), "{public}");
     let grant = signed_in(&gnap, &stub, "printed");
     let printed = format!("{grant:?}");
     for secret in [&grant.access_token, &grant.manage.as_ref().unwrap().access_token, &grant.continuation.as_ref().unwrap().access_token] {

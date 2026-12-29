@@ -26,8 +26,13 @@ const FRONT: &[&str] = &["access_token", "id_token", "token", "value", "continue
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Pending {
+    /// The handle an application keeps (in a cookie or URL) and gives
+    /// `finish_redirect`: 32 random bytes, base64url, independent of the
+    /// interaction nonce.
     pub id: String,
-    pub client_nonce: String,
+    /// The client nonce of the interaction-finish hash. Internal: held only
+    /// inside the sealed grant-in-progress state, never printed.
+    pub(crate) client_nonce: String,
     pub server_nonce: String,
     pub continuation: Continuation,
     pub continue_not_before: f64,
@@ -50,12 +55,12 @@ pub struct Grant {
     pub grant_id: Option<String>,
 }
 
-/// The nonces and the continuation token are redacted.
+/// The id, the server nonce and the continuation token are redacted; the
+/// client nonce is not printed at all.
 impl fmt::Debug for Pending {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Pending")
             .field("id", &redact(&self.id))
-            .field("client_nonce", &redact(&self.client_nonce))
             .field("server_nonce", &redact(&self.server_nonce))
             .field("continuation", &self.continuation)
             .field("continue_not_before", &self.continue_not_before)
@@ -557,8 +562,10 @@ impl Client {
         let cont = read_continuation(answer.get("continue"), "continue", &self.config)?;
         let wait = cont.wait.unwrap_or(0.0);
         let now = now_ms();
+        let mut id = [0u8; 32];
+        rand::rng().fill_bytes(&mut id);
         let item = Pending {
-            id: client_nonce.to_string(),
+            id: crate::codec::b64url(&id),
             client_nonce: client_nonce.to_string(),
             server_nonce: finish.to_string(),
             continuation: cont,

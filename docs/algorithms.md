@@ -11,6 +11,8 @@ Every JWS algorithm has one row in `src/cryptotable.rs`, naming its provider:
 - **josekit** 0.11.1 (MIT OR Apache-2.0, on its RustCrypto backends, never OpenSSL) parses and serializes every compact JWS (the SETs and `id_token` assertions verified, the `jwsd` and `jws` proofs signed) and does the cryptography of the classical rows: `RS256`/`384`/`512`, `PS256`/`384`/`512`, `ES256`/`384`/`512`, `ES256K`, `EdDSA` (Ed25519 and Ed448), verified and signed. The `httpsig` signature value (RFC 9421) comes from the same signer.
 - **This crate's own code** (`src/sigalg.rs`, `src/sigsign.rs`), behind josekit's `JwsVerifier` and `JwsSigner` traits (`src/joseprovider.rs`), does what josekit does not have yet: `Ed25519` by that name (RFC 9864; josekit knows only `EdDSA`), ML-DSA, SLH-DSA and the composite ML-DSA algorithms.
 
+josekit also checks the registered header members of every token it reads: one of the wrong type (a numeric `kid`, a `typ` or `cty` that is not a string, a `jwk` that is not a JWK, an `x5t` or `nonce` that is not base64url) is refused as an invalid signature, whichever provider holds the algorithm. Every base64url segment and key member is decoded strictly: a last character with nonzero unused bits is refused.
+
 When josekit gains one of the second group, its row moves and nothing else changes. The policy (which algorithms are accepted, which keys may be tried, RSA of 2048 bits or more, the refusals) is applied above both providers and is the same for either.
 
 ## Signature algorithms

@@ -492,6 +492,42 @@ pub fn sha256_slot(namespace: &str, kind: &str, id: &str) -> String {
     format!("{kind}.{}", URL_SAFE_NO_PAD.encode(hash.finalize()))
 }
 
+/// The HMAC-SHA-256 slot of an identifier: `kind.` and base64url of the HMAC,
+/// under `key`, of the format, the namespace, the kind and the id, each
+/// length-prefixed.
+pub fn hmac_slot(key: &CacheKey, namespace: &str, kind: &str, id: &str) -> String {
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&key[..]).expect("HMAC takes any key length");
+    for part in [CACHE_FORMAT, namespace, kind, id] {
+        mac.update(&(part.len() as u32).to_be_bytes());
+        mac.update(part.as_bytes());
+    }
+    format!("{kind}.{}", URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))
+}
+
+/// Slots alone, for a structure that keeps values of its own and only needs
+/// its keys hashed (a replay cache): HMACs under a key generated for it and
+/// held only in memory.
+pub struct SlotHasher {
+    namespace: String,
+    key: CacheKey,
+}
+
+impl SlotHasher {
+    pub fn new(namespace: &str) -> Self {
+        Self { namespace: namespace.to_string(), key: random::<32>() }
+    }
+
+    pub fn slot(&self, kind: &str, id: &str) -> String {
+        hmac_slot(&self.key, &self.namespace, kind, id)
+    }
+}
+
+impl fmt::Debug for SlotHasher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SlotHasher").field("namespace", &self.namespace).field("key", &REDACTED).finish()
+    }
+}
+
 /// Prints `message` once per `flag` on standard error (a fixed text, never a secret).
 pub fn warn_once(flag: &AtomicBool, message: &str) {
     if !flag.swap(true, Ordering::SeqCst) {
@@ -545,13 +581,7 @@ impl SealedCache {
     /// The slot of an identifier of a kind (`session`, `sub`, `sid`, ...):
     /// `kind.` and base64url of HMAC-SHA-256 under the index key.
     pub fn slot(&self, kind: &str, id: &str) -> String {
-        let index = self.keys.index_key();
-        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&index[..]).expect("HMAC takes any key length");
-        for part in [CACHE_FORMAT, self.namespace.as_str(), kind, id] {
-            mac.update(&(part.len() as u32).to_be_bytes());
-            mac.update(part.as_bytes());
-        }
-        format!("{kind}.{}", URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))
+        hmac_slot(&self.keys.index_key(), &self.namespace, kind, id)
     }
 
     fn seal(&self, slot: &str, created_at_ms: u64, last_used_at_ms: u64, body: &[u8]) -> String {
@@ -999,7 +1029,7 @@ mod tests {
         assert!(c.read(&slot).is_none(), "idle too long");
         assert!(backend.raw(&slot).is_none(), "and deleted");
         c.write(&slot, b"b", None);
-        for _ in 0..10 {
+        for _ in 0..11 {
             now.fetch_add(90_000, Ordering::SeqCst);
             assert!(c.read(&slot).is_some());
         }

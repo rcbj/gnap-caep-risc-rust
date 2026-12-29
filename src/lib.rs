@@ -4,8 +4,10 @@
 mod client;
 mod codec;
 mod config;
+mod cryptotable;
 mod error;
 mod http;
+mod joseprovider;
 mod keys;
 #[cfg(feature = "pep")]
 pub mod pep;

@@ -91,7 +91,7 @@ pub fn verify_compact(token: &str, keys: &[Map<String, Value>]) -> Result<Verifi
     }
     let header_b = b64_part(parts[0], "header")?;
     let payload_b = b64_part(parts[1], "payload")?;
-    let signature = b64_part(parts[2], "signature")?;
+    b64_part(parts[2], "signature")?;
     let header_val: Value = serde_json::from_slice(&header_b).map_err(|_| fail("signature", "the token's header or payload is not JSON"))?;
     let payload_val: Value = serde_json::from_slice(&payload_b).map_err(|_| fail("signature", "the token's header or payload is not JSON"))?;
     let header = header_val.as_object().cloned().ok_or_else(|| fail("signature", "the token's header or payload is not a JSON object"))?;
@@ -118,13 +118,23 @@ pub fn verify_compact(token: &str, keys: &[Map<String, Value>]) -> Result<Verifi
         let suffix = kid.map(|id| format!(" with kid {id}")).unwrap_or_default();
         return Err(fail("signature", format!("no {spec} signing key{suffix} was published")));
     }
-    let data = format!("{}.{}", parts[0], parts[1]).into_bytes();
+    // The provider is the algorithm table's (cryptotable.rs): josekit, or
+    // this crate's own code behind josekit's trait (joseprovider.rs).
     for jwk in candidates {
-        if sigalg::verify_jwk(jwk, &alg, &data, &signature) {
+        if spec == "RSA" && rsa_bytes(jwk) * 8 < sigalg::RSA_MIN_BITS {
+            continue;
+        }
+        if crate::joseprovider::verify_compact(token, jwk, &alg) {
             return Ok(VerifiedJws { header, payload });
         }
     }
     Err(fail("signature", "the token's signature does not verify against the published keys"))
+}
+
+/// The size of an RSA JWK's modulus in whole octets, as `RsaPublicKey::size`.
+fn rsa_bytes(jwk: &Map<String, Value>) -> usize {
+    let n = jwk.get("n").and_then(|v| v.as_str()).and_then(|v| b64url_decode(v).ok()).unwrap_or_default();
+    n.iter().skip_while(|b| **b == 0).count()
 }
 
 fn b64_part(value: &str, what: &str) -> Result<Vec<u8>, Error> {

@@ -67,7 +67,7 @@ The receiver tells the transmitter which people it cares about (SSF 1.0 §8.1.3.
 
 ## Signature and encryption algorithms
 
-What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md). The classical algorithms are done by josekit, the standard Rust JOSE library (on RustCrypto, without OpenSSL); the post-quantum and hybrid ones, which josekit does not have yet, by this crate's own code behind josekit's traits. [Which library does the work](docs/algorithms.md#which-library-does-the-work) has the table.
 
 ## Credentials
 

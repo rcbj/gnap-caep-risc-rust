@@ -242,10 +242,14 @@ impl Index {
         self.sealed.created_at_ms(local_id)
     }
 
-    /// What `local_id`'s tracking is now: its sign-in time and the marker
-    /// of its last write. Unchanged across a callback, nobody re-tracked it.
-    fn stamp(&self, local_id: &str) -> (Option<u64>, Option<String>) {
-        (self.sealed.created_at_ms(local_id), self.sealed.marker(local_id))
+    /// The marker of `local_id`'s last write (every track changes it).
+    fn marker(&self, local_id: &str) -> Option<String> {
+        self.sealed.marker(local_id)
+    }
+
+    /// Removes `local_id` only while it still carries `marker`.
+    fn take_if_marker(&mut self, local_id: &str, marker: &str) -> Option<TrackedSession> {
+        self.sealed.take_if_marker(local_id, marker).and_then(|record| serde_json::from_value(record).ok())
     }
 
     /// Every sign-in followed, oldest first (expired ones included).
@@ -1088,7 +1092,7 @@ impl Shared {
             if ends {
                 let before: Vec<_> = {
                     let inner = self.inner.lock().unwrap();
-                    sessions.iter().map(|local_id| inner.index.stamp(local_id)).collect()
+                    sessions.iter().map(|local_id| inner.index.marker(local_id)).collect()
                 };
                 let outcome = catch_unwind(AssertUnwindSafe(|| (self.on_end)(&sessions, &mut event)));
                 if outcome.is_err() {
@@ -1099,13 +1103,9 @@ impl Shared {
                     let gone: Vec<TrackedSession> = {
                         let mut inner = self.inner.lock().unwrap();
                         // A sign-in tracked again while the callback ran is
-                        // a new one, and stays followed.
-                        let ended: Vec<&String> = sessions.iter().zip(&before).filter(|(local_id, stamp)| inner.index.stamp(local_id) == **stamp).map(|(local_id, _)| local_id).collect();
-                        let gone = ended.iter().filter_map(|local_id| inner.index.get(local_id)).collect();
-                        for local_id in ended {
-                            inner.index.remove(local_id);
-                        }
-                        gone
+                        // a new one, and stays followed: each is taken only
+                        // while it still carries the marker read before.
+                        sessions.iter().zip(&before).filter_map(|(local_id, marker)| inner.index.take_if_marker(local_id, marker.as_deref()?)).collect()
                     };
                     // On the poll thread: Remove Subject for a person whose
                     // last sign-in the event ended.

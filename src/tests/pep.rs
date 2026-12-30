@@ -603,6 +603,52 @@ fn the_peps_stream_state_follows_the_polls() {
     assert_eq!(pep.status().event_stream, EventStream::Down, "a stopped receiver hears nothing");
 }
 
+/// A poll an application started that finishes after `stop` reports
+/// nothing: the PEP is left `Down`. The application's poll is held, once the
+/// transmitter has answered, until `stop` has been called, which is the
+/// order a slow transmitter produces by chance.
+#[test]
+fn a_poll_that_finishes_after_stop_leaves_the_stream_down() {
+    use crate::pep::EventStream;
+    let pdp = start_pdp();
+    let (_server, _tx, transmitter) = start_transmitter();
+    let client = client(pdp, json!({"ssf": {"transmitter": transmitter}}), json!({"permitCacheMs": 30000}));
+    let pep = client.pep().cloned().unwrap();
+    let mut opt = ReceiverOpt::new(transmitter.clone(), Arc::new(|_, _| {}));
+    opt.poll_interval_ms = 60_000;
+    opt.headers = Some(Arc::new(|_, _, _| vec![("authorization".into(), "GNAP app-token".into())]));
+    opt.on_error = Some(Arc::new(|_: &str| {}));
+    opt.pep = Some(Arc::clone(&pep));
+    let receiver = SignalsReceiver::new(opt).unwrap();
+    receiver.start().unwrap();
+    assert_eq!(pep.status().event_stream, EventStream::Requested);
+    // The application's poll: held on its own thread. A poll_once that joins
+    // the poll thread's first poll is not held, so it asks again until one
+    // of its own is (the poll thread then waits a minute).
+    let (holds, hold_rx) = std::sync::mpsc::channel();
+    let app = {
+        let receiver = receiver.clone();
+        thread::spawn(move || {
+            let hold = receiver.hold_next_poll();
+            holds.send(Arc::clone(&hold)).unwrap();
+            while !hold.was_held() {
+                let _ = receiver.poll_once();
+            }
+        })
+    };
+    let hold = hold_rx.recv().unwrap();
+    hold.wait_until_held();
+    receiver.stop();
+    app.join().unwrap();
+    assert_eq!(pep.status().event_stream, EventStream::Down, "a poll that finished after stop reported the stream up");
+
+    // A new start after that stop reports the stream again.
+    receiver.start().unwrap();
+    assert_eq!(pep.status().event_stream, EventStream::Requested);
+    receiver.stop();
+    assert_eq!(pep.status().event_stream, EventStream::Down);
+}
+
 #[cfg(feature = "local")]
 #[test]
 fn local_mode_fails_closed_then_decides_in_process() {

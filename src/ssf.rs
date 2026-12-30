@@ -464,6 +464,30 @@ struct Inner {
     added: HashSet<String>,
 }
 
+/// For a test: a poll held until `stop` (see `SignalsReceiver::hold_next_poll`).
+#[cfg(test)]
+pub(crate) struct PollHold {
+    thread: thread::ThreadId,
+    held: Mutex<bool>,
+    wake: Condvar,
+}
+
+#[cfg(test)]
+impl PollHold {
+    /// Whether the held poll has reached the hold.
+    pub(crate) fn was_held(&self) -> bool {
+        *self.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Waits until the held poll has reached the hold.
+    pub(crate) fn wait_until_held(&self) {
+        let mut held = self.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !*held {
+            held = self.wake.wait(held).unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+}
+
 struct Flight {
     done: Mutex<bool>,
     cv: Condvar,
@@ -494,6 +518,19 @@ struct Shared {
     inner: Mutex<Inner>,
     flight: Mutex<Option<Arc<Flight>>>,
     running: AtomicBool,
+    /// Counts the starts and stops, and is the lock the PEP's stream state
+    /// is reported under. A poll remembers the generation it began in and
+    /// reports a stream state only if the receiver is still running in it,
+    /// so a poll that finishes after `stop` (on the poll thread, or one an
+    /// application started with `poll_once`) never overwrites the `Down`
+    /// that `stop` reported. `running` changes only while this is held.
+    generation: Mutex<u64>,
+    /// Woken when `generation` changes.
+    generation_changed: Condvar,
+    /// For a test: holds the next poll made on one thread, after the
+    /// transmitter answered and before it is reported, until `stop`.
+    #[cfg(test)]
+    poll_hold: Mutex<Option<Arc<PollHold>>>,
     /// Held by `start` and `stop` from beginning to end, so two starts never
     /// spawn two poll threads and a stop never races a start (#47).
     life: Mutex<()>,
@@ -569,6 +606,10 @@ impl SignalsReceiver {
                 }),
                 flight: Mutex::new(None),
                 running: AtomicBool::new(false),
+                generation: Mutex::new(0),
+                generation_changed: Condvar::new(),
+                #[cfg(test)]
+                poll_hold: Mutex::new(None),
                 life: Mutex::new(()),
                 subject_locks: Mutex::new(HashMap::new()),
                 thread: Mutex::new(None),
@@ -697,9 +738,15 @@ impl SignalsReceiver {
             self.shared.subject_added(session);
         }
         *self.shared.entered.lock().unwrap() = false;
-        self.shared.running.store(true, Ordering::SeqCst);
+        let generation = {
+            let mut generation = self.shared.generation.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.shared.running.store(true, Ordering::SeqCst);
+            *generation += 1;
+            self.shared.generation_changed.notify_all();
+            *generation
+        };
         let shared = self.shared.clone();
-        let handle = thread::Builder::new().name("ssf-poll".into()).spawn(move || shared.background()).map_err(|err| fail("ssf", err.to_string()))?;
+        let handle = thread::Builder::new().name("ssf-poll".into()).spawn(move || shared.background(generation)).map_err(|err| fail("ssf", err.to_string()))?;
         *self.shared.thread.lock().unwrap() = Some(handle);
         let mut entered = self.shared.entered.lock().unwrap();
         while !*entered {
@@ -711,22 +758,51 @@ impl SignalsReceiver {
     /// Stops the poll thread and waits until it has finished. Safe to call
     /// from any thread, any number of times, but not from a handler or
     /// `on_end` (the poll thread would wait for itself).
+    ///
+    /// The PEP is told `Down` here, and nothing after this reports anything
+    /// else: a poll still in flight (on the poll thread, or one an
+    /// application started with `poll_once`) reports a stream state only
+    /// under the same lock, only while running and only in the generation
+    /// it began in.
     pub fn stop(&self) {
         let _life = self.shared.life.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.shared.running.store(false, Ordering::SeqCst);
-        self.shared.wait_cv.notify_all();
+        {
+            let mut generation = self.shared.generation.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.shared.running.swap(false, Ordering::SeqCst) {
+                *generation += 1;
+            }
+            // A stopped receiver hears nothing: the PEP polls from now on.
+            // Reported under the lock a poll reports under, so no poll can
+            // report between the two lines above and this one.
+            #[cfg(feature = "pep")]
+            if let Some(pep) = &self.shared.pep {
+                pep.set_event_stream(crate::pep::EventStream::Down);
+            }
+            self.shared.generation_changed.notify_all();
+        }
+        {
+            // Taken so the wake cannot fall between the poll thread's check
+            // and its wait (it checks under this lock).
+            let _wait = self.shared.wait_mu.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.shared.wait_cv.notify_all();
+        }
         if let Some(handle) = self.shared.thread.lock().unwrap().take() {
             let _ = handle.join();
-        }
-        // A stopped receiver hears nothing: the PEP polls from now on.
-        #[cfg(feature = "pep")]
-        if let Some(pep) = &self.shared.pep {
-            pep.set_event_stream(crate::pep::EventStream::Down);
         }
     }
 
     pub fn poll_once(&self) -> Result<bool, Error> {
         self.shared.poll_once()
+    }
+
+    /// For a test: the next poll this thread makes is held, once the
+    /// transmitter has answered and before it is reported, until `stop`
+    /// has been called.
+    #[cfg(test)]
+    pub(crate) fn hold_next_poll(&self) -> Arc<PollHold> {
+        let hold = Arc::new(PollHold { thread: thread::current().id(), held: Mutex::new(false), wake: Condvar::new() });
+        *self.shared.poll_hold.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&hold));
+        hold
     }
 
     pub fn verify(&self, state: Option<&str>) -> Result<(), Error> {
@@ -897,14 +973,23 @@ impl Shared {
         }
     }
 
-    fn background(self: Arc<Self>) {
+    /// Whether the receiver is running in the generation `generation`.
+    fn is_current(&self, generation: u64) -> bool {
+        let current = self.generation.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.running.load(Ordering::SeqCst) && *current == generation
+    }
+
+    /// Polls until `stop`. `generation` is the start this thread belongs
+    /// to; the thread leaves as soon as it sees a later one, and it polls
+    /// once per pass, never after a stop or a new start.
+    fn background(self: Arc<Self>, generation: u64) {
         {
             let mut entered = self.entered.lock().unwrap();
             *entered = true;
             self.entered_cv.notify_all();
         }
         loop {
-            if !self.running.load(Ordering::SeqCst) {
+            if !self.is_current(generation) {
                 break;
             }
             let mut delay = self.interval;
@@ -916,12 +1001,14 @@ impl Shared {
                     delay = (self.interval.saturating_mul(4)).min(60_000);
                 }
             }
-            if !self.running.load(Ordering::SeqCst) {
-                break;
-            }
             if delay > 0 {
-                let guard = self.wait_mu.lock().unwrap();
+                let guard = self.wait_mu.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if !self.is_current(generation) {
+                    break;
+                }
                 let _ = self.wait_cv.wait_timeout(guard, Duration::from_millis(delay as u64));
+            } else if !self.is_current(generation) {
+                break;
             }
         }
     }
@@ -944,17 +1031,28 @@ impl Shared {
             }
             return flight.result.lock().unwrap().clone().unwrap_or_else(|| Err(fail("ssf", "the poll failed")));
         }
+        let generation = *self.generation.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let result = self.poll_now();
+        #[cfg(test)]
+        self.hold_until_stop(generation);
         // The PEP's view of the stream follows the polls: down while they
         // fail (it polls its own policies instead), and what the stream
-        // carries again once one succeeds.
+        // carries again once one succeeds. Reported under the lock `stop`
+        // reports `Down` under, and only while the receiver is running in
+        // the generation this poll began in, so a poll that finishes after
+        // `stop` reports nothing.
         #[cfg(feature = "pep")]
         if let Some(pep) = &self.pep {
-            let state = if result.is_ok() { *self.pep_stream.lock().unwrap() } else { Some(crate::pep::EventStream::Down) };
-            if let Some(state) = state {
-                pep.set_event_stream(state);
+            let current = self.generation.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.running.load(Ordering::SeqCst) && *current == generation {
+                let state = if result.is_ok() { *self.pep_stream.lock().unwrap() } else { Some(crate::pep::EventStream::Down) };
+                if let Some(state) = state {
+                    pep.set_event_stream(state);
+                }
             }
         }
+        #[cfg(not(feature = "pep"))]
+        let _ = generation;
         *flight.result.lock().unwrap() = Some(result.clone());
         *flight.done.lock().unwrap() = true;
         flight.cv.notify_all();
@@ -965,6 +1063,26 @@ impl Shared {
             }
         }
         result
+    }
+
+    /// For a test: waits, if `hold_next_poll` asked for it on this thread,
+    /// until the generation the poll began in (`generation`) has ended.
+    #[cfg(test)]
+    fn hold_until_stop(&self, generation: u64) {
+        let hold = {
+            let mut slot = self.poll_hold.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slot.as_ref().map(|hold| hold.thread == thread::current().id()) != Some(true) {
+                return;
+            }
+            slot.take()
+        };
+        let Some(hold) = hold else { return };
+        *hold.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+        hold.wake.notify_all();
+        let mut current = self.generation.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *current == generation {
+            current = self.generation_changed.wait(current).unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
     }
 
     fn poll_now(&self) -> Result<bool, Error> {

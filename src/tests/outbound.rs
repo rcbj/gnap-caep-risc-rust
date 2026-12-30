@@ -20,7 +20,7 @@ use super::MustErr;
 use crate::codec::{b64std_decode, b64url, b64url_decode, sha256};
 use crate::keys::{load_client_key_with, public_key_object, ClientKey, GNAP_PQ_PENDING};
 use crate::proof::{attached_jws, detached_jws, sign_request};
-use crate::sigalg::verify_jwk;
+use crate::joseprovider::verify_raw as verify_jwk;
 use crate::sigsign::{test_key, SIGNING_ALGORITHMS};
 
 const TARGET: &str = "https://as.example.test/gnap";

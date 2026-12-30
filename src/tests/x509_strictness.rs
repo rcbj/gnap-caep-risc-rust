@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 
-//! The certificates x509-cert refuses where x509-parser read them. Every
+//! Certificates must be strict DER: those that are not are refused. Every
 //! certificate this crate reads (the client certificate check in keys.rs,
 //! the subjectAltName match in http.rs) goes through
-//! `x509_cert::Certificate::from_der`, so that is what is pinned.
+//! `x509_cert::Certificate::from_der`, so that is what is tested.
 
 use x509_cert::der::Decode;
 use x509_cert::Certificate;
@@ -16,11 +16,11 @@ fn good() -> Vec<u8> {
 }
 
 #[test]
-fn x509_cert_refusals_are_pinned() {
+fn certificates_that_are_not_strict_der_are_refused() {
     let good = good();
     assert!(Certificate::from_der(&good).is_ok());
-    for (what, der) in refused_since_x509_cert(&good) {
-        assert!(Certificate::from_der(&der).is_err(), "x509-cert now reads {what}: the pin is out of date");
+    for (what, der) in not_strict_der(&good) {
+        assert!(Certificate::from_der(&der).is_err(), "a certificate that is not strict DER was read: {what}");
     }
     for (what, der) in still_read(&good) {
         assert!(Certificate::from_der(&der).is_ok(), "{what}");
@@ -104,11 +104,11 @@ fn with_key_usage_critical(cert: &[u8], critical: u8) -> Vec<u8> {
     with_tbs_field(cert, index, tlv(0xa3, &tlv(0x30, &key_usage)))
 }
 
-/// Each certificate x509-cert refuses and x509-parser accepted, and why.
-/// The owner has not yet decided whether to accept these refusals or to read
-/// such certificates some other way; until then this list pins them, so a
-/// change in either direction shows here.
-fn refused_since_x509_cert(good: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
+/// Each certificate that is not strict DER, and why: every one is refused
+/// (x509-parser, used before 0.3.0, read them). Strict DER is the intended
+/// behaviour; there is no lenient fallback, and a change in either direction
+/// shows here.
+fn not_strict_der(good: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
     let mut trailing = good.to_vec();
     trailing.extend_from_slice(&[0x00, 0x00]);
     vec![

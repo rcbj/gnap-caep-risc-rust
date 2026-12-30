@@ -84,6 +84,17 @@ Every URL this library reads, compares or dials (an issuer, a metadata or endpoi
 
 Every other URL is read as before. An IPv6 literal (`http://[::1]:8080/`) is accepted.
 
+## Certificates
+
+Every certificate this library reads must be strict DER (X.509 as RFC 5280 profiles it). Since 0.3.0 the library refuses certificates in these forms, which it used to accept:
+
+- **A serial number longer than 20 octets** (not counting a leading sign octet), or one with a redundant leading zero octet.
+- **Data after the end of the certificate.**
+- **A date before 1970.**
+- **A UTCTime without seconds, or with a time-zone offset** in place of `Z`.
+- **A GeneralizedTime with fractional seconds.**
+- **A BOOLEAN encoded as `0x01`**, such as an extension's `critical` flag; DER requires `0xFF`.
+
 ## Signature and encryption algorithms
 
 What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md). The classical algorithms are done by josekit, the standard Rust JOSE library (on RustCrypto, without OpenSSL); the post-quantum and hybrid ones, which josekit does not have yet, by this crate's own code behind josekit's traits. [Which library does the work](docs/algorithms.md#which-library-does-the-work) has the table.

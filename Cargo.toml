@@ -16,7 +16,7 @@ categories = ["authentication"]
 [dependencies]
 base64 = "0.23"
 const-oid = "0.10"
-# Signature verification of every algorithm iya-sts signs with (src/sigalg.rs).
+# Signing (src/sigsign.rs) and the post-quantum verification (src/sigalg.rs).
 ed25519-dalek = "3"
 # The only Ed448 implementation on the signature 3 / RustCrypto 0.14 generation
 # is a pre-release; pinned exactly so a later pre-release is a deliberate update.

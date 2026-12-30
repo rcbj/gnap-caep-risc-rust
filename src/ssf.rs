@@ -283,7 +283,8 @@ pub fn subject_of(sub_id: &Value, issuer: &str) -> Map<String, Value> {
     }
     let one = simple(Some(sub_id), issuer);
     let mut out = Map::new();
-    if let Some(sub) = one.get("sub") {
+    // A bare opaque subject is the person's sub.
+    if let Some(sub) = one.get("sub").or_else(|| one.get("opaque")) {
         out.insert("person".into(), Value::String(sub.clone()));
     }
     if let Some(email) = one.get("email") {
@@ -1157,7 +1158,7 @@ impl Shared {
     /// covered.
     fn signed_in_by(&self, sessions: Vec<String>, iat: Option<f64>) -> Vec<String> {
         let arrival = now_ms() as u64;
-        let iat_ms = iat.filter(|at| *at > 0.0).map(|at| (at * 1000.0) as u64).unwrap_or(arrival);
+        let iat_ms = iat.filter(|at| at.is_finite() && *at > 0.0 && *at < (u64::MAX / 1000) as f64).map(|at| (at * 1000.0) as u64).unwrap_or(arrival);
         let cutoff = iat_ms.min(arrival).saturating_add(60_000);
         let inner = self.inner.lock().unwrap();
         sessions.into_iter().filter(|local_id| inner.index.created_at_ms(local_id).map_or(true, |at| at <= cutoff)).collect()

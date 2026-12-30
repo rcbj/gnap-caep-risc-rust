@@ -294,6 +294,8 @@ fn reads_subject_forms() {
     assert!(other.is_empty());
     let email = subject_of(&json!({"format": "email", "email": "A@x.com"}), "https://i");
     assert_eq!(email.get("email").and_then(|v| v.as_str()), Some("A@x.com"));
+    let opaque = subject_of(&json!({"format": "opaque", "id": "urn:uuid:b"}), "https://i");
+    assert_eq!(opaque.get("person").and_then(|v| v.as_str()), Some("urn:uuid:b"), "a bare opaque subject is the sub");
 }
 
 #[test]
@@ -883,6 +885,11 @@ fn a_late_set_ends_only_sign_ins_by_its_iat_plus_a_minute() {
     deliver(&state, Events::ACCOUNT_DISABLED, subject, json!({"__iat": now - 30}), rsa_key(), None, None);
     receiver.poll_once().unwrap();
     assert_eq!(ended.lock().unwrap().clone(), vec!["y-1".to_string()], "30 s after the iat: ended, and a re-track keeps the sign-in time");
+    ended.lock().unwrap().clear();
+    receiver.track(sign_in("y-2", "yara"));
+    deliver(&state, Events::ACCOUNT_DISABLED, json!({"format": "iss_sub", "iss": base, "sub": "yara"}), json!({"__iat": 1e300}), rsa_key(), None, None);
+    receiver.poll_once().unwrap();
+    assert_eq!(ended.lock().unwrap().clone(), vec!["y-2".to_string()], "an iat that is not a valid time is the arrival");
     receiver.stop();
 }
 

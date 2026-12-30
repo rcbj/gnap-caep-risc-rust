@@ -808,6 +808,11 @@ fn an_email_is_taken_only_when_verified() {
         let finished = gnap.finish_redirect(format!("hash={digest}&interact_ref={iref}"), &[pending.id.as_str()]).unwrap();
         assert_eq!(finished.grant.subject.as_ref().unwrap().email.as_deref(), email, "{user}");
     }
+    let claims = |value: Value| json!({"email_verified": value}).as_object().unwrap().clone();
+    assert!(crate::subject::email_verified(&claims(json!(true))));
+    for not in [json!("true"), json!(1), json!(false), json!(null)] {
+        assert!(!crate::subject::email_verified(&claims(not.clone())), "{not}");
+    }
 }
 
 /// A finish carrying another browser's pending id is refused, even while that browser's own

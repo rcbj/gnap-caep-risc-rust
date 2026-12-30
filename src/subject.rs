@@ -150,13 +150,9 @@ pub fn person_from(subject: &Value, check: &IdCheck<'_>) -> Result<Option<Person
     }))
 }
 
-/// `email_verified` is true (a boolean, or the string some providers send).
-fn email_verified(claims: &Map<String, Value>) -> bool {
-    match claims.get("email_verified") {
-        Some(Value::Bool(verified)) => *verified,
-        Some(Value::String(verified)) => verified == "true",
-        _ => false,
-    }
+/// `email_verified` is the boolean true (a string "true" is not).
+pub(crate) fn email_verified(claims: &Map<String, Value>) -> bool {
+    claims.get("email_verified") == Some(&Value::Bool(true))
 }
 
 fn find<'a>(list: Option<&'a Vec<Value>>, format: &str, field: &str) -> Option<&'a Map<String, Value>> {

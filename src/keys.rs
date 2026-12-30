@@ -73,7 +73,7 @@ pub fn load_client_key_with(private_key: &str, certificate_pem: &str, proof: &st
         return Err(fail("config", "keyProof \"mtls\" needs certificate"));
     }
     if chosen == "mtls" && !matches!(alg.as_str(), "RS256" | "ES256" | "ES384") && !(alg == "EdDSA" && !secret.is_ed448()) {
-        // rustls (ring) signs the TLS handshake with RSA, P-256, P-384 or Ed25519 only.
+        // The client-certificate key types: RSA, P-256, P-384 or Ed25519.
         return Err(fail("config", format!("keyProof \"mtls\" needs an RSA, P-256, P-384 or Ed25519 key, not {}", secret.describe())));
     }
     if chosen == "mtls" {

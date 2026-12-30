@@ -16,6 +16,7 @@ mod sigalg;
 mod sigsign;
 mod ssf;
 mod subject;
+mod tlsprovider;
 pub mod token_cache;
 mod urlutil;
 
@@ -35,13 +36,14 @@ mod tests;
 
 use std::sync::OnceLock;
 
+/// The rustls provider every TLS configuration here names
+/// (`tlsprovider.rs`, aws-lc-rs). It is also offered once as the process
+/// default; a default the application installed first is kept.
 pub(crate) fn provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
-    static PROVIDER: OnceLock<std::sync::Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
-    PROVIDER
-        .get_or_init(|| {
-            let provider = rustls::crypto::ring::default_provider();
-            let _ = provider.clone().install_default();
-            std::sync::Arc::new(provider)
-        })
-        .clone()
+    static OFFERED: OnceLock<()> = OnceLock::new();
+    let provider = tlsprovider::provider();
+    OFFERED.get_or_init(|| {
+        let _ = (*provider).clone().install_default();
+    });
+    provider
 }

@@ -10,6 +10,8 @@ The private key stays in this process. The same `gnap.json` shape as the Python 
 docker build --target test .
 ```
 
+TLS is rustls on the aws-lc-rs provider, preferring the hybrid post-quantum key exchange X25519MLKEM768 (X25519 is still offered). Building aws-lc-rs needs **cmake and a C compiler** (and NASM on Windows); the Dockerfile installs cmake, and the Rust image carries gcc. The library names this provider on every TLS configuration it builds (`src/tlsprovider.rs`), so an application that links another rustls provider, or installs a different process default, does not change it.
+
 The `test` stage runs `cargo test`, then `cargo test --all-features`, in `rust:1-bookworm`. GitHub Actions uses that command. Do not run Cargo on the host. The demo image does not run the suite.
 
 With every feature, the suite also drives the demo's two PEP-protected pages through its real routes (`src/bin/demo.rs`, `mod tests::protected`): a `local` PEP holds the demo application's own policy (`src/tests/demo_orders_policy.xml`, the XACML iya-sts stores for the install script's ALFA) against a stub realm whose PIP answers `attr1` per person. A signed-in person with `attr1=abc123` and an `acr` gets 200 on `GET /attribute-protected` and `GET /orders/42`; `attr1` another value or absent gets 403 on `/attribute-protected`; `POST /orders/42` is 403; a sign-in without an `acr` gets 403 on `GET /orders/42`; signed out, both are 401. Each status is checked against the decision's `http_status()`.

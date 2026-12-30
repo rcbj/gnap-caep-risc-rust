@@ -11,8 +11,11 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use url::Url;
-use x509_parser::prelude::*;
+use crate::http_url::{Host, HttpUrl};
+use x509_cert::der::Decode;
+use x509_cert::ext::pkix::name::GeneralName;
+use x509_cert::ext::pkix::SubjectAltName;
+use x509_cert::Certificate;
 
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 
@@ -31,24 +34,31 @@ pub struct Answer {
 }
 
 pub fn send(raw_url: &str, method: &str, headers: &[(String, String)], body: Option<&str>, tls: &TlsOpt, code: &'static str) -> Result<Answer, Error> {
-    let url = Url::parse(raw_url).map_err(|_| fail(code, format!("{raw_url} is not an http(s) URL")))?;
-    if url.scheme() != "http" && url.scheme() != "https" {
-        return Err(fail(code, format!("{raw_url} is not an http(s) URL")));
-    }
-    let host = url.host_str().ok_or_else(|| fail(code, format!("{raw_url} is not an http(s) URL")))?;
-    let port = url.port_or_known_default().unwrap_or(80);
-    let mut stream = TcpStream::connect((host, port)).map_err(|err| fail(code, format!("{raw_url}: {err}")))?;
+    let url = HttpUrl::parse(raw_url).map_err(|_| fail(code, format!("{raw_url} is not an http(s) URL")))?;
+    let host = socket_host(&url);
+    let port = url.port_or_default();
+    let mut stream = TcpStream::connect((host.as_str(), port)).map_err(|err| fail(code, format!("{raw_url}: {err}")))?;
     stream.set_read_timeout(Some(Duration::from_secs(15))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(15))).ok();
     let deadline = Instant::now() + Duration::from_secs(15);
     if url.scheme() == "https" {
-        let name = ServerName::try_from(host.to_string()).map_err(|_| fail(code, format!("{raw_url} is not an http(s) URL")))?;
+        let name = ServerName::try_from(host.clone()).map_err(|_| fail(code, format!("{raw_url} is not an http(s) URL")))?;
         let config = tls_config(tls, code)?;
         let mut conn = ClientConnection::new(config, name).map_err(|err| fail(code, format!("{raw_url}: {err}")))?;
         let mut tls_stream = rustls::Stream::new(&mut conn, &mut stream);
         exchange(&mut tls_stream, &url, method, headers, body, deadline, code)
     } else {
         exchange(&mut stream, &url, method, headers, body, deadline, code)
+    }
+}
+
+/// The host as a socket address and a TLS server name take it: an IPv6
+/// literal without the brackets the URL writes it in (`[::1]` is `::1`),
+/// anything else as the URL writes it. The `host` header keeps the brackets.
+fn socket_host(url: &HttpUrl) -> String {
+    match url.host() {
+        Host::Ipv6(address) => address.to_string(),
+        _ => url.host_str().to_string(),
     }
 }
 
@@ -70,10 +80,10 @@ fn tls_config(tls: &TlsOpt, code: &'static str) -> Result<Arc<ClientConfig>, Err
     Ok(Arc::new(config))
 }
 
-fn exchange<S: Read + Write>(stream: &mut S, url: &Url, method: &str, headers: &[(String, String)], body: Option<&str>, deadline: Instant, code: &'static str) -> Result<Answer, Error> {
-    let path = if url.path().is_empty() { "/" } else { url.path() };
+fn exchange<S: Read + Write>(stream: &mut S, url: &HttpUrl, method: &str, headers: &[(String, String)], body: Option<&str>, deadline: Instant, code: &'static str) -> Result<Answer, Error> {
+    let path = url.path();
     let target = format!("{path}{}", url.query().map(|q| format!("?{q}")).unwrap_or_default());
-    let host = url.host_str().unwrap_or("");
+    let host = url.host_str();
     let host_header = match url.port() {
         Some(port) => format!("{host}:{port}"),
         None => host.to_string(),
@@ -255,9 +265,9 @@ impl ServerCertVerifier for Pinned {
     }
 }
 
-fn name_matches(der: &[u8], server_name: &ServerName<'_>) -> bool {
-    let Ok((_, cert)) = X509Certificate::from_der(der) else { return false };
-    let Ok(Some(sans)) = cert.subject_alternative_name() else { return false };
+pub(crate) fn name_matches(der: &[u8], server_name: &ServerName<'_>) -> bool {
+    let Ok(cert) = Certificate::from_der(der) else { return false };
+    let Ok(Some((_, sans))) = cert.tbs_certificate().get_extension::<SubjectAltName>() else { return false };
     let host = match server_name {
         ServerName::DnsName(name) => name.as_ref().to_string(),
         ServerName::IpAddress(ip) => match ip {
@@ -266,16 +276,17 @@ fn name_matches(der: &[u8], server_name: &ServerName<'_>) -> bool {
         },
         _ => return false,
     };
-    for name in &sans.value.general_names {
+    for name in &sans.0 {
         match name {
-            GeneralName::DNSName(dns) if dns.eq_ignore_ascii_case(&host) => return true,
-            GeneralName::IPAddress(bytes) => {
+            GeneralName::DnsName(dns) if dns.as_str().eq_ignore_ascii_case(&host) => return true,
+            GeneralName::IpAddress(bytes) => {
+                let bytes = bytes.as_bytes();
                 if let Ok(ip) = host.parse::<std::net::IpAddr>() {
                     let raw: &[u8] = match ip {
                         std::net::IpAddr::V4(v4) => &v4.octets(),
                         std::net::IpAddr::V6(v6) => &v6.octets(),
                     };
-                    if raw == *bytes {
+                    if raw == bytes {
                         return true;
                     }
                 }
@@ -324,4 +335,57 @@ fn pem_pairs(text: &str) -> Vec<(String, Vec<u8>)> {
         rest = &body[stop + marker.len()..];
     }
     out
+}
+
+#[cfg(test)]
+mod ipv6_tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn an_ipv6_literal_is_dialled_without_its_brackets() {
+        let host = |raw: &str| socket_host(&HttpUrl::parse(raw).unwrap());
+        assert_eq!(host("http://[::1]:8080/"), "::1");
+        assert_eq!(host("https://[2001:DB8::1]/"), "2001:db8::1");
+        assert_eq!(host("http://127.0.0.1/"), "127.0.0.1");
+        assert_eq!(host("https://Example.COM/"), "example.com");
+        assert!(ServerName::try_from(host("https://[::1]/")).is_ok(), "a TLS server name for an IPv6 literal");
+        // What TcpStream::connect is given reads as an IPv6 socket address
+        // with no lookup; with its brackets it is no address and no name.
+        use std::net::ToSocketAddrs;
+        let target = (host("http://[::1]:8080/"), 8080);
+        let addresses: Vec<_> = (target.0.as_str(), target.1).to_socket_addrs().unwrap().collect();
+        assert_eq!(addresses, vec!["[::1]:8080".parse().unwrap()]);
+        assert!(("[::1]", 8080).to_socket_addrs().is_err(), "the bracketed form, which was dialled before");
+    }
+
+    /// A plain http request to [::1] reaches the listener, with the brackets
+    /// kept in the host header. Skipped where the machine has no IPv6
+    /// loopback.
+    #[test]
+    fn a_request_to_an_ipv6_literal_is_answered() {
+        let Ok(listener) = TcpListener::bind("[::1]:0") else {
+            eprintln!("no IPv6 loopback here: skipped");
+            return;
+        };
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                seen.extend_from_slice(&buf[..n]);
+            }
+            stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}").unwrap();
+            String::from_utf8_lossy(&seen).into_owned()
+        });
+        let answer = send(&format!("http://[::1]:{port}/x"), "GET", &[], None, &TlsOpt::default(), "test").unwrap_or_else(|err| panic!("{}", err.message));
+        assert_eq!((answer.status, answer.body.as_str()), (200, "{}"));
+        let request = server.join().unwrap();
+        assert!(request.contains(&format!("host: [::1]:{port}\r\n")), "{request}");
+    }
 }

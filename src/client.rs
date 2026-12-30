@@ -5,6 +5,7 @@ use crate::codec::{as_f64, as_str, dump, parse, string_list, timing_eq};
 use crate::config::{read_file, resolve, Config};
 use crate::error::{fail, Continuation, Error};
 use crate::http::{self, Answer, TlsOpt};
+use crate::http_url::HttpUrl;
 use crate::keys::public_key_object;
 use crate::proof::{attached_jws, detached_jws, interaction_hash_with, sign_request};
 use crate::subject::{person_from, IdCheck, Person};
@@ -270,8 +271,8 @@ impl Client {
                 let mut token = [0u8; 32];
                 rand::rng().fill_bytes(&mut token);
                 push_token = crate::codec::b64url(&token);
-                let mut uri = url::Url::parse(finish).map_err(|_| fail("config", "finishUri is not a URL"))?;
-                uri.query_pairs_mut().append_pair(PUSH_TOKEN_PARAM, &push_token);
+                let mut uri = HttpUrl::parse(finish).map_err(|_| fail("config", "finishUri is not a URL"))?;
+                uri.append_pair(PUSH_TOKEN_PARAM, &push_token);
                 finish_doc.insert("uri".into(), Value::String(uri.to_string()));
             } else {
                 finish_doc.insert("uri".into(), Value::String(finish.clone()));
@@ -609,10 +610,7 @@ impl Client {
         if redirect.is_empty() {
             return Err(fail("protocol", "the interaction is not a redirect"));
         }
-        let Ok(url) = url::Url::parse(redirect) else { return Err(fail("protocol", format!("interact.redirect is not a URL: {redirect}"))) };
-        if url.host_str().is_none() {
-            return Err(fail("protocol", format!("interact.redirect is not a URL: {redirect}")));
-        }
+        let Ok(url) = HttpUrl::parse(redirect) else { return Err(fail("protocol", format!("interact.redirect is not a URL: {redirect}"))) };
         if url.scheme() != "https" && !(url.scheme() == "http" && (self.config.allow_insecure || is_loopback(redirect))) {
             return Err(fail("validation", format!("interact.redirect must use https: {redirect}")));
         }
@@ -966,10 +964,7 @@ impl Client {
     }
 
     fn check_origin(&self, uri: &str, what: &str) -> Result<(), Error> {
-        let Ok(parts) = url::Url::parse(uri) else { return Err(fail("validation", format!("{what} is not a URL: {uri}"))) };
-        if parts.scheme() != "http" && parts.scheme() != "https" || parts.host_str().is_none() {
-            return Err(fail("validation", format!("{what} is not a URL: {uri}")));
-        }
+        let Ok(parts) = HttpUrl::parse(uri) else { return Err(fail("validation", format!("{what} is not a URL: {uri}"))) };
         if parts.scheme() != "https" && !self.config.allow_insecure {
             return Err(fail("validation", format!("{what} must use https: {uri}")));
         }
@@ -1011,7 +1006,7 @@ impl QuerySource for &HashMap<String, String> {
 fn query_text(text: &str) -> Result<HashMap<String, Vec<String>>, Error> {
     let mut text = text.to_string();
     if text.contains("://") || text.starts_with('/') {
-        let parsed = if text.contains("://") { url::Url::parse(&text).ok() } else { url::Url::parse(&format!("http://local{text}")).ok() };
+        let parsed = if text.contains("://") { HttpUrl::parse(&text).ok() } else { HttpUrl::parse(&format!("http://local{text}")).ok() };
         let Some(parsed) = parsed else { return Err(fail("validation", "the finish redirect could not be read")) };
         text = parsed.query().unwrap_or("").to_string();
     } else if text.starts_with('?') || text.starts_with('#') {
@@ -1073,7 +1068,7 @@ fn read_continuation(raw: Option<&Value>, what: &str, config: &Config) -> Result
 }
 
 fn check_origin_config(uri: &str, what: &str, config: &Config) -> Result<(), Error> {
-    let Ok(parts) = url::Url::parse(uri) else { return Err(fail("validation", format!("{what} is not a URL: {uri}"))) };
+    let Ok(parts) = HttpUrl::parse(uri) else { return Err(fail("validation", format!("{what} is not a URL: {uri}"))) };
     if parts.scheme() != "https" && !config.allow_insecure {
         return Err(fail("validation", format!("{what} must use https: {uri}")));
     }
@@ -1102,8 +1097,8 @@ fn expect(grant: &Grant, expected: Option<&str>) -> Result<(), Error> {
 }
 
 fn grant_id_of(uri: &str) -> Option<String> {
-    let url = url::Url::parse(uri).ok()?;
-    let chunk = url.path_segments()?.filter(|s| !s.is_empty()).last()?;
+    let url = HttpUrl::parse(uri).ok()?;
+    let chunk = url.path_segments().filter(|s| !s.is_empty()).last()?;
     Some(urlencoding_decode(chunk))
 }
 

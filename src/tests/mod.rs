@@ -16,6 +16,7 @@ mod ssf;
 mod stub_realm;
 mod subject;
 mod trust_chain;
+mod x509_strictness;
 
 trait MustErr<T> {
     fn must_err(self) -> crate::Error;

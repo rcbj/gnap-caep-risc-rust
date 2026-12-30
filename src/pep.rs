@@ -87,9 +87,9 @@ pub(crate) fn build(section: &Value, defaults: &Defaults<'_>, client_key: &Clien
 /// `idTokenIssuer` is not used: it defaults to the grant endpoint's origin,
 /// which drops the realm.
 pub fn default_pdp_url(grant_endpoint: &str) -> String {
-    let Ok(url) = url::Url::parse(grant_endpoint) else { return String::new() };
-    let origin = url.origin().ascii_serialization();
-    let segments: Vec<&str> = url.path_segments().map(|s| s.filter(|p| !p.is_empty()).collect()).unwrap_or_default();
+    let Ok(url) = crate::http_url::HttpUrl::parse(grant_endpoint) else { return String::new() };
+    let origin = url.origin();
+    let segments: Vec<&str> = url.path_segments().filter(|p| !p.is_empty()).collect();
     match segments.as_slice() {
         ["realm", realm, ..] => format!("{origin}/realm/{realm}"),
         _ => origin,

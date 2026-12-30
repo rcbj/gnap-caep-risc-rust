@@ -10,7 +10,8 @@ use crate::codec::sha256;
 use crate::error::{fail, Error};
 use crate::sigsign::{jwk_thumbprint, SigningKey};
 use serde_json::{Map, Value};
-use x509_parser::prelude::*;
+use x509_cert::der::{Decode, Reader, SliceReader};
+use x509_cert::Certificate;
 
 /// The key proof methods (RFC 9635 section 7.3) this client signs.
 pub const PROOFS: &[&str] = &["mtls", "httpsig", "jwsd", "jws"];
@@ -154,20 +155,37 @@ impl ClientKey {
 }
 
 fn same_public(secret: &SigningKey, cert_der: &[u8]) -> Result<bool, Error> {
-    let (_, cert) = X509Certificate::from_der(cert_der).map_err(|err| fail("config", format!("the certificate could not be read: {err}")))?;
-    let spki = cert.public_key();
+    let cert = Certificate::from_der(cert_der).map_err(|err| fail("config", format!("the certificate could not be read: {err}")))?;
+    let spki = cert.tbs_certificate().subject_public_key_info();
+    let bits = spki.subject_public_key.raw_bytes();
     if let SigningKey::Rsa(key) = secret {
         use rsa::traits::PublicKeyParts;
-        let public = spki.parsed().map_err(|err| fail("config", format!("the certificate could not be read: {err}")))?;
-        return Ok(match public {
-            x509_parser::public_key::PublicKey::RSA(rsa_key) => {
-                rsa::BoxedUint::from_be_slice_vartime(rsa_key.modulus).to_be_bytes_trimmed_vartime() == key.n().to_be_bytes_trimmed_vartime()
-                    && rsa::BoxedUint::from_be_slice_vartime(rsa_key.exponent).to_be_bytes_trimmed_vartime() == key.e().to_be_bytes_trimmed_vartime()
-            }
-            _ => false,
-        });
+        // Only an rsaEncryption key is read as RSA (RFC 8017 appendix A.1.1:
+        // RSAPublicKey ::= SEQUENCE { modulus, publicExponent }); a key of any
+        // other algorithm is not this one.
+        if spki.algorithm.oid != RSA_ENCRYPTION {
+            return Ok(false);
+        }
+        let (modulus, exponent) = rsa_public_parts(bits).map_err(|err| fail("config", format!("the certificate could not be read: {err}")))?;
+        return Ok(rsa::BoxedUint::from_be_slice_vartime(modulus).to_be_bytes_trimmed_vartime() == key.n().to_be_bytes_trimmed_vartime()
+            && rsa::BoxedUint::from_be_slice_vartime(exponent).to_be_bytes_trimmed_vartime() == key.e().to_be_bytes_trimmed_vartime());
     }
-    Ok(spki.subject_public_key.data.as_ref() == secret.public_bytes().as_slice())
+    Ok(bits == secret.public_bytes().as_slice())
+}
+
+/// rsaEncryption (RFC 8017 appendix A.1).
+const RSA_ENCRYPTION: x509_cert::spki::ObjectIdentifier = x509_cert::spki::ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
+
+/// The modulus and public exponent of an RSAPublicKey, each as its INTEGER's
+/// bytes.
+fn rsa_public_parts(der: &[u8]) -> Result<(&[u8], &[u8]), x509_cert::der::Error> {
+    use x509_cert::der::asn1::IntRef;
+    let mut reader = SliceReader::new(der)?;
+    reader.sequence(|seq| {
+        let modulus = IntRef::decode(seq)?;
+        let exponent = IntRef::decode(seq)?;
+        Ok((modulus.as_bytes(), exponent.as_bytes()))
+    })
 }
 
 fn first_cert_der(text: &str) -> Result<Vec<u8>, Error> {

@@ -13,8 +13,7 @@
 use rustls::crypto::{aws_lc_rs, CryptoProvider};
 use std::sync::{Arc, OnceLock};
 
-/// The provider, built once: ureq pools connections per provider, so every
-/// configuration shares this one `Arc`.
+/// The provider, built once, so every configuration shares this one `Arc`.
 pub fn provider() -> Arc<CryptoProvider> {
     static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
     PROVIDER

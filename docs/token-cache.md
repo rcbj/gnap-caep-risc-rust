@@ -25,7 +25,7 @@ This library holds two kinds of state in the process. It keeps the **grants in p
 
 ## Sealed entries
 
-An entry is `{"v":1,"kid","nonce","ct"}`, AES-256-GCM from RustCrypto `aes-gcm`, with a fresh 12-byte nonce per write. The additional authenticated data is `iya-token-cache/v1`, the namespace, the hashed slot and the `kid`, each length-prefixed. An entry that does not open is deleted and treated as absent.
+An entry is `{"v":1,"kid","nonce","ct","m"}`, AES-256-GCM from RustCrypto `aes-gcm`, with a fresh 12-byte nonce per write. It also carries `m`, a sign-in marker: a digest of the entry's write-once generation, kept when the entry is touched or re-sealed and new when it is written again. It is not a secret and is never trusted for a read. The additional authenticated data is `iya-token-cache/v1`, the namespace, the hashed slot and the `kid`, each length-prefixed. An entry that does not open is deleted and treated as absent.
 
 ## Rotation
 
@@ -54,7 +54,8 @@ An application that keeps grants for many sessions can use the same building blo
 - At the size bound, an entry past its expiry goes first, then the oldest-written. The choice is made from plaintext, identifier-free metadata, without opening any entry. A sealed index removes an entry together with its index rows, and a live entry's index row is never dropped to make room.
 - Versions are below 2^53, so they survive JSON, and they are never reused.
 - Base64url is canonical: a padded or otherwise non-canonical envelope is malformed.
-- An account-wide event that names `{user, session}` ends every session of the person. Only CAEP `session-revoked` is narrowed to the session it names.
+- An account-wide event that names `{user, session}` ends every session of the person. Only CAEP `session-revoked` is narrowed to the session it names. An email is matched only when verified: the library keeps a person's email only when `email_verified` is true, and an email an application passes to `track` must be a verified one. An account-wide event that names only a session ends every session of the people who own a session there, and that session alone only when nobody does.
+- A SET ends only sessions signed in at or before min(its `iat`, its arrival) plus 60 seconds, so a late SET does not end a newer sign-in. The sign-in time is kept when a session is tracked again or refreshed, and is sealed with the record; a session whose sign-in time is unknown counts as covered.
 
 ## Wiping
 

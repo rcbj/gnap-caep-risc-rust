@@ -51,11 +51,15 @@ fn id_jwk() -> Value {
 }
 
 fn id_token(issuer: &str, aud: &str, sub: &str) -> String {
+    id_token_verified(issuer, aud, sub, true)
+}
+
+fn id_token_verified(issuer: &str, aud: &str, sub: &str, email_verified: bool) -> String {
     let header = b64url(br#"{"alg":"RS256","kid":"id1","typ":"JWT"}"#);
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
     let payload = b64url(serde_json::to_string(&json!({
         "iss": issuer, "aud": aud, "sub": sub, "exp": now + 600, "iat": now,
-        "email": format!("{sub}@example.com"), "sid": "sess-1", "name": "Ada",
+        "email": format!("{sub}@example.com"), "email_verified": email_verified, "sid": "sess-1", "name": "Ada",
     })).unwrap().as_bytes());
     let signing = format!("{header}.{payload}");
     let sig = SigningKey::<Sha256>::new(id_key().clone()).sign(signing.as_bytes()).to_vec();
@@ -240,7 +244,8 @@ fn dispatch(stub: &Stub, method: &str, path: &str, headers: &HashMap<String, Str
         let iss_sub = behavior.iss_sub.clone().unwrap_or(sub.clone());
         let bearer = behavior.bearer;
         drop(behavior);
-        let token = id_token(&stub.base, &aud, &sub);
+        // A person whose name starts "unverified" has an unverified email.
+        let token = id_token_verified(&stub.base, &aud, &sub, !sub.starts_with("unverified"));
         let value = if asked["interact_ref"].as_str().is_some_and(|r| r.starts_with("as-")) { format!("access-{sub}") } else { "access-1".to_string() };
         let mut access = json!({
             "value": value,
@@ -788,6 +793,20 @@ fn concurrency_many_users_sign_in_at_once_each_with_their_own_grant() {
             assert_eq!(grant.subject.as_ref().unwrap().email.as_deref(), Some(format!("{user}@example.com").as_str()));
             assert_eq!(grant.access_token, format!("access-{user}"));
         }
+    }
+}
+
+/// An email is taken only when the provider says it is verified.
+#[test]
+fn an_email_is_taken_only_when_verified() {
+    let stub = start_server();
+    let gnap = client(&stub, "httpsig");
+    for (user, email) in [("verified-ann", Some("verified-ann@example.com")), ("unverified-bo", None)] {
+        let pending = gnap.request_grant().unwrap().pending.unwrap();
+        let iref = format!("as-{user}");
+        let digest = finish_hash(&pending.client_nonce, &iref, &format!("{}/gnap", stub.base));
+        let finished = gnap.finish_redirect(format!("hash={digest}&interact_ref={iref}"), &[pending.id.as_str()]).unwrap();
+        assert_eq!(finished.grant.subject.as_ref().unwrap().email.as_deref(), email, "{user}");
     }
 }
 

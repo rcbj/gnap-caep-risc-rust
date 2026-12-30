@@ -135,7 +135,9 @@ pub fn person_from(subject: &Value, check: &IdCheck<'_>) -> Result<Option<Person
     let _ = b64url_decode;
     Ok(Some(Person {
         sub,
-        email: claims.get("email").and_then(as_str).map(|s| s.to_string()),
+        // An email is matched (by the Shared Signals receiver, among
+        // others) only when the provider says it is verified.
+        email: email_verified(&claims).then(|| claims.get("email").and_then(as_str).map(|s| s.to_string())).flatten(),
         name: claims.get("name").and_then(as_str).map(|s| s.to_string()),
         preferred_username: claims.get("preferred_username").and_then(as_str).map(|s| s.to_string()),
         sid: claims.get("sid").or_else(|| claims.get("session_id")).and_then(as_str).map(|s| s.to_string()),
@@ -146,6 +148,15 @@ pub fn person_from(subject: &Value, check: &IdCheck<'_>) -> Result<Option<Person
         iss,
         uid,
     }))
+}
+
+/// `email_verified` is true (a boolean, or the string some providers send).
+fn email_verified(claims: &Map<String, Value>) -> bool {
+    match claims.get("email_verified") {
+        Some(Value::Bool(verified)) => *verified,
+        Some(Value::String(verified)) => verified == "true",
+        _ => false,
+    }
 }
 
 fn find<'a>(list: Option<&'a Vec<Value>>, format: &str, field: &str) -> Option<&'a Map<String, Value>> {

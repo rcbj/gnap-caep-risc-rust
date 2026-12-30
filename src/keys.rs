@@ -121,7 +121,14 @@ pub fn public_key_object(key: &ClientKey) -> Result<Value, Error> {
 /// (ECDSA `r || s`, ML-DSA/SLH-DSA raw, composites as SPEC.md section 1.7),
 /// which RFC 9421 uses too.
 pub fn sign(key: &ClientKey, data: &[u8]) -> Result<Vec<u8>, Error> {
-    key.secret.sign(&key.alg, data).map_err(|err| fail("config", err))
+    crate::joseprovider::sign_raw(&key.secret, &key.alg, data).map_err(|err| fail("config", err))
+}
+
+/// A compact JWS of `payload` under `header`, by the algorithm table's
+/// provider (`joseprovider.rs`): josekit serializes it, and signs it unless
+/// the key's algorithm is one of this crate's own (`sigsign.rs`).
+pub fn sign_compact(key: &ClientKey, header: &serde_json::Map<String, serde_json::Value>, payload: &[u8]) -> Result<String, Error> {
+    crate::joseprovider::sign_compact(&key.secret, &key.alg, header, payload).map_err(|err| fail("config", err))
 }
 
 pub fn fingerprint(der: &[u8]) -> String {

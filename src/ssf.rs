@@ -99,7 +99,7 @@ pub fn verify_compact(token: &str, keys: &[Map<String, Value>]) -> Result<Verifi
     }
     let header_b = b64_part(parts[0], "header")?;
     let payload_b = b64_part(parts[1], "payload")?;
-    let signature = b64_part(parts[2], "signature")?;
+    b64_part(parts[2], "signature")?;
     let header_val: Value = serde_json::from_slice(&header_b).map_err(|_| fail("signature", "the token's header or payload is not JSON"))?;
     let payload_val: Value = serde_json::from_slice(&payload_b).map_err(|_| fail("signature", "the token's header or payload is not JSON"))?;
     let header = header_val.as_object().cloned().ok_or_else(|| fail("signature", "the token's header or payload is not a JSON object"))?;
@@ -126,13 +126,23 @@ pub fn verify_compact(token: &str, keys: &[Map<String, Value>]) -> Result<Verifi
         let suffix = kid.map(|id| format!(" with kid {id}")).unwrap_or_default();
         return Err(fail("signature", format!("no {spec} signing key{suffix} was published")));
     }
-    let data = format!("{}.{}", parts[0], parts[1]).into_bytes();
+    // The provider is the algorithm table's (cryptotable.rs): josekit, or
+    // this crate's own code behind josekit's trait (joseprovider.rs).
     for jwk in candidates {
-        if sigalg::verify_jwk(jwk, &alg, &data, &signature) {
+        if spec == "RSA" && rsa_bytes(jwk) * 8 < sigalg::RSA_MIN_BITS {
+            continue;
+        }
+        if crate::joseprovider::verify_compact(token, jwk, &alg) {
             return Ok(VerifiedJws { header, payload });
         }
     }
     Err(fail("signature", "the token's signature does not verify against the published keys"))
+}
+
+/// The size of an RSA JWK's modulus in whole octets, as `RsaPublicKey::size`.
+fn rsa_bytes(jwk: &Map<String, Value>) -> usize {
+    let n = jwk.get("n").and_then(|v| v.as_str()).and_then(|v| b64url_decode(v).ok()).unwrap_or_default();
+    n.iter().skip_while(|b| **b == 0).count()
 }
 
 fn b64_part(value: &str, what: &str) -> Result<Vec<u8>, Error> {
@@ -225,6 +235,11 @@ impl Index {
 
     fn remove(&mut self, local_id: &str) {
         self.sealed.remove(local_id);
+    }
+
+    /// When `local_id` was first followed (its sign-in), if it is.
+    fn created_at_ms(&self, local_id: &str) -> Option<u64> {
+        self.sealed.created_at_ms(local_id)
     }
 
     /// Every sign-in followed, oldest first (expired ones included).
@@ -551,6 +566,8 @@ impl SignalsReceiver {
     /// `start`, which makes it for every tracked person. A refusal (a 403 is
     /// iya-sts#2234's "no active session" race) or a failure goes to
     /// `on_error` and is not retried; the sign-in is never failed by it.
+    /// The session's `email` is matched against events, so it must be a
+    /// verified one (`Person::email` is set only when `email_verified`).
     pub fn track(&self, session: TrackedSession) {
         let replaced = {
             let mut inner = self.shared.inner.lock().unwrap();
@@ -1031,7 +1048,7 @@ impl Shared {
         for (kind, body) in events {
             let sub_id = payload.get("sub_id").cloned().or_else(|| body.as_object().and_then(|one| one.get("subject")).cloned());
             let subject = subject_of(sub_id.as_ref().unwrap_or(&Value::Null), &issuer);
-            let sessions = self.sessions_for(&kind, &subject);
+            let sessions = self.signed_in_by(self.sessions_for(&kind, &subject), payload.get("iat").and_then(crate::codec::as_f64));
             let ends = self.end_on.iter().any(|one| one == &kind) && !sessions.is_empty();
             let mut event = SignalEvent {
                 event_type: kind.clone(),
@@ -1114,8 +1131,36 @@ impl Shared {
             let wanted = email.to_ascii_lowercase();
             return inner.index.find("email", &wanted);
         }
-        // An account-wide event that names only a session: that session.
-        by_session
+        // An account-wide event that names only a session: every sign-in of
+        // the people who own a sign-in there, and that session's alone when
+        // nobody does.
+        let mut owners: Vec<String> = by_session.iter().filter_map(|local_id| inner.index.get(local_id)).filter_map(|session| session.person).filter(|person| !person.is_empty()).collect();
+        owners.sort();
+        owners.dedup();
+        if owners.is_empty() {
+            return by_session;
+        }
+        let mut out: Vec<String> = Vec::new();
+        for person in &owners {
+            out.extend(inner.index.find("person", person));
+        }
+        for local_id in by_session {
+            if !out.contains(&local_id) {
+                out.push(local_id);
+            }
+        }
+        out
+    }
+
+    /// A SET ends only sign-ins at or before the earlier of its `iat` and
+    /// its arrival plus a minute; a sign-in whose time is unknown counts as
+    /// covered.
+    fn signed_in_by(&self, sessions: Vec<String>, iat: Option<f64>) -> Vec<String> {
+        let arrival = now_ms() as u64;
+        let iat_ms = iat.filter(|at| *at > 0.0).map(|at| (at * 1000.0) as u64).unwrap_or(arrival);
+        let cutoff = iat_ms.min(arrival).saturating_add(60_000);
+        let inner = self.inner.lock().unwrap();
+        sessions.into_iter().filter(|local_id| inner.index.created_at_ms(local_id).map_or(true, |at| at <= cutoff)).collect()
     }
 
     /// The subject a tracked sign-in is followed by, in the form `handle`

@@ -228,9 +228,15 @@ pub(super) fn deliver(state: &Mutex<Tx>, kind: &str, sub_id: Value, extra: Value
     let base = tx.base.clone();
     let mut event = Map::new();
     event.insert("event_timestamp".into(), json!(1));
+    // A test sets the SET's iat with `__iat` (seconds); it is now otherwise.
+    let mut iat = json!(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs());
     if let Some(extra) = extra.as_object() {
         for (key, value) in extra {
-            event.insert(key.clone(), value.clone());
+            if key == "__iat" {
+                iat = value.clone();
+            } else {
+                event.insert(key.clone(), value.clone());
+            }
         }
     }
     let token = jws(
@@ -238,7 +244,7 @@ pub(super) fn deliver(state: &Mutex<Tx>, kind: &str, sub_id: Value, extra: Value
             "iss": iss.unwrap_or(&base),
             "aud": aud.unwrap_or("my-app"),
             "jti": jti,
-            "iat": 1,
+            "iat": iat,
             "sub_id": sub_id,
             "events": {kind: event},
         }),
@@ -828,6 +834,58 @@ fn each_revoking_event_ends_exactly_the_persons_sign_ins() {
 
 /// An account-wide event that names `{user, session}` ends every sign-in of
 /// the person; only CAEP session-revoked is narrowed to the session.
+fn ending_receiver(base: &str, ended: Arc<Mutex<Vec<String>>>) -> SignalsReceiver {
+    let mut opt = ReceiverOpt::new(base.to_string(), Arc::new(move |ids, _event| ended.lock().unwrap().extend(ids.iter().cloned())));
+    opt.poll_interval_ms = 60_000;
+    opt.add_subjects = false;
+    opt.headers = Some(Arc::new(|_m, _u, _b| vec![("authorization".into(), "GNAP app-token".into())]));
+    let receiver = SignalsReceiver::new(opt).unwrap();
+    receiver.start().unwrap();
+    receiver
+}
+
+#[test]
+fn an_account_wide_event_naming_only_a_session_ends_every_sign_in_of_its_owners() {
+    warm_keys();
+    let (_server, state, base) = start_transmitter();
+    let ended = Arc::new(Mutex::new(Vec::<String>::new()));
+    let receiver = ending_receiver(&base, ended.clone());
+    let at = |local: &str, who: &str, idp: &str| TrackedSession { idp_session: Some(idp.into()), ..sign_in(local, who) };
+    receiver.track(at("w-1", "wendy", "IDP-W1"));
+    receiver.track(at("w-2", "wendy", "IDP-W2"));
+    receiver.track(at("x-1", "xavier", "IDP-X1"));
+    deliver(&state, Events::ACCOUNT_DISABLED, json!({"format": "complex", "session": {"format": "opaque", "id": "IDP-W1"}}), json!({}), rsa_key(), None, None);
+    receiver.poll_once().unwrap();
+    let mut gone = ended.lock().unwrap().clone();
+    gone.sort();
+    assert_eq!(gone, vec!["w-1".to_string(), "w-2".to_string()], "every sign-in of the person who owns it");
+    ended.lock().unwrap().clear();
+    receiver.track(at("x-2", "xavier", "IDP-X2"));
+    deliver(&state, Events::SESSION_REVOKED, json!({"format": "complex", "session": {"format": "opaque", "id": "IDP-X1"}}), json!({}), rsa_key(), None, None);
+    receiver.poll_once().unwrap();
+    assert_eq!(ended.lock().unwrap().clone(), vec!["x-1".to_string()], "session-revoked narrows to the session");
+    receiver.stop();
+}
+
+#[test]
+fn a_late_set_ends_only_sign_ins_by_its_iat_plus_a_minute() {
+    warm_keys();
+    let (_server, state, base) = start_transmitter();
+    let ended = Arc::new(Mutex::new(Vec::<String>::new()));
+    let receiver = ending_receiver(&base, ended.clone());
+    receiver.track(sign_in("y-1", "yara"));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let subject = json!({"format": "iss_sub", "iss": base, "sub": "yara"});
+    deliver(&state, Events::ACCOUNT_DISABLED, subject.clone(), json!({"__iat": now - 120}), rsa_key(), None, None);
+    receiver.poll_once().unwrap();
+    assert!(ended.lock().unwrap().is_empty(), "signed in 120 s after the iat: kept");
+    receiver.track(sign_in("y-1", "yara"));
+    deliver(&state, Events::ACCOUNT_DISABLED, subject, json!({"__iat": now - 30}), rsa_key(), None, None);
+    receiver.poll_once().unwrap();
+    assert_eq!(ended.lock().unwrap().clone(), vec!["y-1".to_string()], "30 s after the iat: ended, and a re-track keeps the sign-in time");
+    receiver.stop();
+}
+
 #[test]
 fn an_account_wide_event_naming_a_session_ends_every_sign_in_of_the_person() {
     warm_keys();

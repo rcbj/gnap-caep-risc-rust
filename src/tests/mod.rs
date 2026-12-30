@@ -9,6 +9,8 @@ mod install_script;
 mod outbound;
 #[cfg(feature = "pep")]
 mod pep;
+mod provider_concurrency;
+mod strict_base64;
 mod sig_interop;
 mod ssf;
 mod stub_realm;

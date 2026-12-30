@@ -265,7 +265,7 @@ impl ServerCertVerifier for Pinned {
     }
 }
 
-fn name_matches(der: &[u8], server_name: &ServerName<'_>) -> bool {
+pub(crate) fn name_matches(der: &[u8], server_name: &ServerName<'_>) -> bool {
     let Ok(cert) = Certificate::from_der(der) else { return false };
     let Ok(Some((_, sans))) = cert.tbs_certificate().get_extension::<SubjectAltName>() else { return false };
     let host = match server_name {

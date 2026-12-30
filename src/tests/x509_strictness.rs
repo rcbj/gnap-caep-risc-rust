@@ -18,12 +18,16 @@ fn good() -> Vec<u8> {
 #[test]
 fn certificates_that_are_not_strict_der_are_refused() {
     let good = good();
-    assert!(Certificate::from_der(&good).is_ok());
+    let name = rustls::pki_types::ServerName::try_from("pinned.example").unwrap();
+    // The library's own reading (the pinned verifier's subjectAltName match,
+    // src/http.rs) and the parse beneath it and keys.rs.
+    let read = |der: &[u8]| (crate::http::name_matches(der, &name), Certificate::from_der(der).is_ok());
+    assert_eq!(read(&good), (true, true));
     for (what, der) in not_strict_der(&good) {
-        assert!(Certificate::from_der(&der).is_err(), "a certificate that is not strict DER was read: {what}");
+        assert_eq!(read(&der), (false, false), "a certificate that is not strict DER was read: {what}");
     }
     for (what, der) in still_read(&good) {
-        assert!(Certificate::from_der(&der).is_ok(), "{what}");
+        assert_eq!(read(&der), (true, true), "{what}");
     }
 }
 
@@ -95,13 +99,18 @@ fn with_time(cert: &[u8], which: usize, time: Vec<u8>) -> Vec<u8> {
     with_tbs_field(cert, 4, tlv(0x30, &times.concat()))
 }
 
-/// `cert` with one extension only, keyUsage, its critical BOOLEAN encoded as
-/// the single octet `critical`.
+/// `cert` with its keyUsage extension (added if it has none) marked
+/// critical, the BOOLEAN encoded as the single octet `critical`. Every other
+/// extension is kept as it was.
 fn with_key_usage_critical(cert: &[u8], critical: u8) -> Vec<u8> {
+    const KEY_USAGE: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x0f];
     let fields = tbs_fields(cert);
     let index = fields.iter().position(|field| field[0] == 0xa3).expect("the certificate has extensions");
-    let key_usage = tlv(0x30, &[tlv(0x06, &[0x55, 0x1d, 0x0f]), tlv(0x01, &[critical]), tlv(0x04, &tlv(0x03, &[0x05, 0xa0]))].concat());
-    with_tbs_field(cert, index, tlv(0xa3, &tlv(0x30, &key_usage)))
+    let (_, wrapper, _) = read_tlv(&fields[index]);
+    let (_, list, _) = read_tlv(wrapper);
+    let mut extensions: Vec<Vec<u8>> = children(list).into_iter().filter(|extension| !read_tlv(extension).1.starts_with(KEY_USAGE)).collect();
+    extensions.push(tlv(0x30, &[KEY_USAGE.to_vec(), tlv(0x01, &[critical]), tlv(0x04, &tlv(0x03, &[0x05, 0xa0]))].concat()));
+    with_tbs_field(cert, index, tlv(0xa3, &tlv(0x30, &extensions.concat())))
 }
 
 /// Each certificate that is not strict DER, and why: every one is refused
@@ -112,7 +121,7 @@ fn not_strict_der(good: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
     let mut trailing = good.to_vec();
     trailing.extend_from_slice(&[0x00, 0x00]);
     vec![
-        ("a serial number of 22 octets (x509-cert allows 21: RFC 5280's 20 and a sign octet)", with_tbs_field(good, 1, tlv(0x02, &[0x01; 22]))),
+        ("a serial number whose DER encoding is 22 octets (more than 21: RFC 5280's 20, plus one)", with_tbs_field(good, 1, tlv(0x02, &[0x01; 22]))),
         ("a serial number with a redundant leading 00", with_tbs_field(good, 1, tlv(0x02, &[0x00, 0x01]))),
         ("bytes after the certificate", trailing),
         ("a notBefore before 1970 (UTCTime 1950)", with_time(good, 0, tlv(0x17, b"500101000000Z"))),
@@ -129,7 +138,7 @@ fn still_read(good: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
     vec![
         ("the certificate put back as it was", with_tbs_field(good, 1, tbs_fields(good)[1].clone())),
         ("a serial number of 20 octets", with_tbs_field(good, 1, tlv(0x02, &[0x01; 20]))),
-        ("a serial number of 21 octets", with_tbs_field(good, 1, tlv(0x02, &[0x01; 21]))),
+        ("a serial number whose DER encoding is 21 octets", with_tbs_field(good, 1, tlv(0x02, &[0x01; 21]))),
         ("a notBefore of 1970 (UTCTime 700101000000Z)", with_time(good, 0, tlv(0x17, b"700101000000Z"))),
         ("a GeneralizedTime notAfter in 2050", with_time(good, 1, tlv(0x18, b"20500101000000Z"))),
         ("a critical BOOLEAN encoded FF", with_key_usage_critical(good, 0xff)),

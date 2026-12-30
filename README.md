@@ -88,7 +88,7 @@ Every other URL is read as before. An IPv6 literal (`http://[::1]:8080/`) is acc
 
 Every certificate this library reads must be strict DER (X.509 as RFC 5280 profiles it). Since 0.3.0 the library refuses certificates in these forms, which it used to accept:
 
-- **A serial number longer than 20 octets** (not counting a leading sign octet), or one with a redundant leading zero octet.
+- **A serial number whose DER encoding is longer than 21 octets** (RFC 5280's 20, plus one), or one with a redundant leading zero octet.
 - **Data after the end of the certificate.**
 - **A date before 1970.**
 - **A UTCTime without seconds, or with a time-zone offset** in place of `Z`.

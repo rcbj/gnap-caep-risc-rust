@@ -32,11 +32,12 @@ pub struct Pending {
     pub id: String,
     /// The client nonce of the interaction-finish hash. Internal: held only
     /// inside the sealed grant-in-progress state, never printed.
-    pub(crate) client_nonce: String,
+    pub client_nonce: String,
     /// The push finish's token (`gnap_push` in `finish.uri`): a random value
     /// per grant that finds this grant in progress without opening any other.
+    /// Empty for a grant that is not finished by push.
     #[serde(default)]
-    pub(crate) push_token: String,
+    pub push_token: String,
     pub server_nonce: String,
     pub continuation: Continuation,
     pub continue_not_before: f64,
@@ -165,6 +166,24 @@ struct RotationFlight {
 /// How long a rotated grant is remembered for a caller that still holds the
 /// grant from before the rotation.
 const ROTATED_REMEMBERED_SEC: u64 = 60;
+
+/// Publishes a rotation leader's answer when it is dropped: on its return,
+/// or while it unwinds from a panic (then an error).
+struct RotationGuard<'a> {
+    flights: &'a Mutex<HashMap<String, Arc<RotationFlight>>>,
+    key: &'a str,
+    flight: &'a RotationFlight,
+    answer: Option<Result<Grant, Error>>,
+}
+
+impl Drop for RotationGuard<'_> {
+    fn drop(&mut self) {
+        let answer = self.answer.take().unwrap_or_else(|| Err(fail("protocol", "the rotation failed")));
+        self.flights.lock().unwrap_or_else(|e| e.into_inner()).remove(self.key);
+        *self.flight.answer.lock().unwrap_or_else(|e| e.into_inner()) = Some(answer);
+        self.flight.done.notify_all();
+    }
+}
 
 impl Client {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, Error> {
@@ -418,18 +437,17 @@ impl Client {
             }
             return answer.clone().unwrap();
         }
+        // The leader's answer is published from a guard, so a leader that
+        // panics still lets its waiters go (with an error) and frees the slot.
+        let mut guard = RotationGuard { flights: &self.rotations, key: &key, flight: &flight, answer: None };
         let result = self.rotate_once(grant, manage);
-        {
-            let mut flights = self.rotations.lock().unwrap_or_else(|e| e.into_inner());
-            if let Ok(next) = &result {
-                if let Ok(body) = serde_json::to_vec(next).map(zeroize::Zeroizing::new) {
-                    self.rotated.write(&key, &body, None);
-                }
+        if let Ok(next) = &result {
+            if let Ok(body) = serde_json::to_vec(next).map(zeroize::Zeroizing::new) {
+                self.rotated.write(&key, &body, None);
             }
-            flights.remove(&key);
         }
-        *flight.answer.lock().unwrap_or_else(|e| e.into_inner()) = Some(result.clone());
-        flight.done.notify_all();
+        guard.answer = Some(result.clone());
+        drop(guard);
         result
     }
 
@@ -1095,4 +1113,33 @@ fn first(names: &HashMap<String, Vec<String>>, key: &str) -> Option<String> {
 
 fn now_ms() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0)
+}
+
+#[cfg(test)]
+mod rotation_guard_test {
+    use super::*;
+
+    #[test]
+    fn a_rotation_leader_that_panics_still_releases_its_waiters() {
+        let flights: Mutex<HashMap<String, Arc<RotationFlight>>> = Mutex::new(HashMap::new());
+        let flight = Arc::new(RotationFlight::default());
+        flights.lock().unwrap().insert("k".into(), Arc::clone(&flight));
+        let waiter = {
+            let flight = Arc::clone(&flight);
+            std::thread::spawn(move || {
+                let mut answer = flight.answer.lock().unwrap();
+                while answer.is_none() {
+                    answer = flight.done.wait(answer).unwrap();
+                }
+                answer.clone().unwrap().is_err()
+            })
+        };
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = RotationGuard { flights: &flights, key: "k", flight: &flight, answer: None };
+            panic!("the leader panics");
+        }));
+        assert!(panicked.is_err());
+        assert!(waiter.join().unwrap(), "the waiter gets an error, not a hang");
+        assert!(flights.lock().unwrap().is_empty(), "the slot is freed");
+    }
 }

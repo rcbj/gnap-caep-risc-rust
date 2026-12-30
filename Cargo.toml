@@ -16,7 +16,7 @@ categories = ["authentication"]
 [dependencies]
 # The token cache (src/token_cache.rs, shared with the sibling libraries):
 # AES-256-GCM, HMAC-SHA-256, and keys and plaintexts wiped when dropped.
-aes-gcm = "0.11"
+aes-gcm = { version = "0.11", features = ["zeroize"] }
 base64 = "0.23"
 const-oid = "0.10"
 # Signature verification of every algorithm iya-sts signs with (src/sigalg.rs).

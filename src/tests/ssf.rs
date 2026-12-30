@@ -894,6 +894,50 @@ fn a_late_set_ends_only_sign_ins_by_its_iat_plus_a_minute() {
 }
 
 #[test]
+fn a_sign_in_tracked_again_while_the_callback_runs_stays_followed() {
+    warm_keys();
+    let (_server, state, base) = start_transmitter();
+    let ended = Arc::new(Mutex::new(Vec::<String>::new()));
+    let slot: Arc<Mutex<Option<SignalsReceiver>>> = Arc::new(Mutex::new(None));
+    let (ended_cb, slot_cb) = (ended.clone(), slot.clone());
+    let mut opt = ReceiverOpt::new(base.to_string(), Arc::new(move |ids: &[String], _event: &mut SignalEvent| {
+        let first = ended_cb.lock().unwrap().is_empty();
+        ended_cb.lock().unwrap().extend(ids.iter().cloned());
+        // The person signs in again under the same local id meanwhile.
+        if first {
+            if let Some(receiver) = slot_cb.lock().unwrap().as_ref() {
+                receiver.track(sign_in("z-1", "zed"));
+            }
+        }
+    }));
+    opt.poll_interval_ms = 60_000;
+    opt.add_subjects = false;
+    opt.headers = Some(Arc::new(|_m, _u, _b| vec![("authorization".into(), "GNAP app-token".into())]));
+    let receiver = SignalsReceiver::new(opt).unwrap();
+    receiver.start().unwrap();
+    *slot.lock().unwrap() = Some(receiver.clone());
+    receiver.track(sign_in("z-1", "zed"));
+    receiver.track(sign_in("z-2", "zed"));
+    let subject = json!({"format": "iss_sub", "iss": base, "sub": "zed"});
+    deliver(&state, Events::ACCOUNT_DISABLED, subject.clone(), json!({}), rsa_key(), None, None);
+    receiver.poll_once().unwrap();
+    ended.lock().unwrap().clear();
+    deliver(&state, Events::ACCOUNT_DISABLED, subject, json!({}), rsa_key(), None, None);
+    receiver.poll_once().unwrap();
+    assert_eq!(ended.lock().unwrap().clone(), vec!["z-1".to_string()], "the re-tracked sign-in is still followed; the other was forgotten");
+    slot.lock().unwrap().take();
+    receiver.stop();
+}
+
+#[test]
+fn a_signal_event_never_prints_the_sessions_it_ended() {
+    let event = SignalEvent { event_type: "e".into(), payload: json!({}), subject: serde_json::Map::from_iter([("person".to_string(), json!("secret-sub"))]), jti: "j1".into(), sessions: vec!["local-session-1".into()], ended: true, iat: None, txn: None };
+    let printed = format!("{event:?}");
+    assert!(!printed.contains("local-session-1") && !printed.contains("secret-sub"), "{printed}");
+    assert!(printed.contains("1 redacted") && printed.contains("person"), "{printed}");
+}
+
+#[test]
 fn an_account_wide_event_naming_a_session_ends_every_sign_in_of_the_person() {
     warm_keys();
     let (_server, state, base) = start_transmitter();

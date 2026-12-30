@@ -242,6 +242,12 @@ impl Index {
         self.sealed.created_at_ms(local_id)
     }
 
+    /// What `local_id`'s tracking is now: its sign-in time and the marker
+    /// of its last write. Unchanged across a callback, nobody re-tracked it.
+    fn stamp(&self, local_id: &str) -> (Option<u64>, Option<String>) {
+        (self.sealed.created_at_ms(local_id), self.sealed.marker(local_id))
+    }
+
     /// Every sign-in followed, oldest first (expired ones included).
     fn all(&self) -> Vec<TrackedSession> {
         self.sealed.all().into_iter().filter_map(|record| serde_json::from_value(record).ok()).collect()
@@ -334,6 +340,24 @@ pub struct SignalEvent {
     pub ended: bool,
     pub iat: Option<f64>,
     pub txn: Option<String>,
+}
+
+/// Prints the event without the local session ids it ended, or the
+/// subject's values: only their count and kinds.
+impl std::fmt::Debug for SignalEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut kinds: Vec<&str> = self.subject.keys().map(String::as_str).collect();
+        kinds.sort_unstable();
+        f.debug_struct("SignalEvent")
+            .field("event_type", &self.event_type)
+            .field("jti", &self.jti)
+            .field("subject", &format_args!("[redacted: {}]", kinds.join(", ")))
+            .field("sessions", &format_args!("[{} redacted]", self.sessions.len()))
+            .field("ended", &self.ended)
+            .field("iat", &self.iat)
+            .field("txn", &self.txn)
+            .finish_non_exhaustive()
+    }
 }
 
 pub type EndFn = dyn Fn(&[String], &mut SignalEvent) + Send + Sync;
@@ -1062,6 +1086,10 @@ impl Shared {
                 txn: payload.get("txn").and_then(|v| v.as_str()).map(|s| s.to_string()),
             };
             if ends {
+                let before: Vec<_> = {
+                    let inner = self.inner.lock().unwrap();
+                    sessions.iter().map(|local_id| inner.index.stamp(local_id)).collect()
+                };
                 let outcome = catch_unwind(AssertUnwindSafe(|| (self.on_end)(&sessions, &mut event)));
                 if outcome.is_err() {
                     self.report(&format!("ssf: onEndSessions threw for {kind} (SET {jti} is still acknowledged)"));
@@ -1070,8 +1098,11 @@ impl Shared {
                 if event.ended {
                     let gone: Vec<TrackedSession> = {
                         let mut inner = self.inner.lock().unwrap();
-                        let gone = sessions.iter().filter_map(|local_id| inner.index.get(local_id)).collect();
-                        for local_id in &sessions {
+                        // A sign-in tracked again while the callback ran is
+                        // a new one, and stays followed.
+                        let ended: Vec<&String> = sessions.iter().zip(&before).filter(|(local_id, stamp)| inner.index.stamp(local_id) == **stamp).map(|(local_id, _)| local_id).collect();
+                        let gone = ended.iter().filter_map(|local_id| inner.index.get(local_id)).collect();
+                        for local_id in ended {
                             inner.index.remove(local_id);
                         }
                         gone

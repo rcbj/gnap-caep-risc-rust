@@ -2,13 +2,15 @@
 # The demo image below does not run it.
 FROM rust:1-bookworm AS test
 # python3 and openssl run scripts/trust_chain.py in src/tests/trust_chain.rs.
-RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl && rm -rf /var/lib/apt/lists/*
+# cmake and a C compiler (gcc is in the image) build aws-lc-rs, the TLS provider.
+RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl cmake && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
 # The default build (a pep section refused), then every feature (the embedded PEP, local mode).
 RUN cargo test && cargo test --all-features
 
 FROM rust:1-bookworm AS build
+RUN apt-get update && apt-get install -y --no-install-recommends cmake && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 # Only what the binary is compiled from, so a new trust chain in demo/ does not rebuild it.
 COPY Cargo.toml Cargo.lock ./

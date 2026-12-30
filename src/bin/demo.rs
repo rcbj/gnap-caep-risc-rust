@@ -16,6 +16,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+// The library's URL module (src/http_url.rs), shared by the four client
+// libraries; the demo reads and moves its URLs with it, as the library does.
+#[path = "../http_url.rs"]
+mod http_url;
+use http_url::HttpUrl;
+
 /// The demo's cookie names, unique to this repository: browsers do not
 /// separate cookies by port, so two demos on one host under generic names
 /// (`gsid`, `gpending`) overwrote each other's sign-in (#86).
@@ -1107,10 +1113,10 @@ fn find_split(buf: &[u8]) -> Option<usize> {
 
 fn split_target(target: &str) -> (String, HashMap<String, String>) {
     let joined = if target.starts_with('/') { format!("http://demo.local{target}") } else { target.to_string() };
-    let Ok(url) = url::Url::parse(&joined) else { return (target.to_string(), HashMap::new()) };
+    let Ok(url) = HttpUrl::parse(&joined) else { return (target.to_string(), HashMap::new()) };
     let mut query = HashMap::new();
     for (key, value) in url.query_pairs() {
-        query.entry(key.into_owned()).or_insert_with(|| value.into_owned());
+        query.entry(key).or_insert(value);
     }
     (url.path().to_string(), query)
 }
@@ -1853,9 +1859,8 @@ fn on_port(raw: &str, port: &str) -> String {
     if port_n == 0 {
         return raw.to_string();
     }
-    let Ok(mut parsed) = url::Url::parse(raw) else { return raw.to_string() };
-    let Some(host) = parsed.host_str() else { return raw.to_string() };
-    let lower = host.to_ascii_lowercase();
+    let Ok(mut parsed) = HttpUrl::parse(raw) else { return raw.to_string() };
+    let lower = parsed.host_str().to_ascii_lowercase();
     if lower != "localhost" && lower != "127.0.0.1" && lower != "::1" {
         return raw.to_string();
     }
@@ -1869,21 +1874,16 @@ fn replace_origin(value: &str, public: &str) -> String {
     if value.is_empty() {
         return String::new();
     }
-    let Ok(base) = url::Url::parse(&format!("{}/", public.trim_end_matches('/'))) else { return value.to_string() };
-    let Ok(mut next) = url::Url::parse(value) else { return value.to_string() };
+    let Ok(base) = HttpUrl::parse(&format!("{}/", public.trim_end_matches('/'))) else { return value.to_string() };
+    let Ok(mut next) = HttpUrl::parse(value) else { return value.to_string() };
     if next.set_scheme(base.scheme()).is_err() {
         return value.to_string();
     }
-    if let Some(host) = base.host_str() {
-        if next.set_host(Some(host)).is_err() {
-            return value.to_string();
-        }
+    if next.set_host(base.host_str()).is_err() {
+        return value.to_string();
     }
     if next.set_port(base.port()).is_err() {
         return value.to_string();
-    }
-    if next.path().is_empty() {
-        next.set_path("/");
     }
     next.to_string()
 }

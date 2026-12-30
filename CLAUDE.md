@@ -12,6 +12,8 @@ let done = client.finish_redirect(query, &[started.pending.as_ref().unwrap().id.
 
 ## Token and grant state (#90)
 
+`src/http_url.rs` is shared word for word with the other three Rust client libraries (oidc-caep-risc-rust, gnap-caep-risc-rust, saml2-sp-rust, wsfed-caep-rust); change all four together and compare them with `md5sum`. It stands where the `url` crate stood: absolute http(s) URLs only, no userinfo, no whitespace, control character or backslash, no IDNA (a non-ASCII host is refused: an internationalised name is given in its A-label form), and otherwise the WHATWG reading `url::Url` gives, which its differential test (`url` is a dev-dependency only) holds it to. A binary that reads URLs includes it with `#[path]`; the library does not export it.
+
 `src/token_cache.rs` is shared word for word with oidc-caep-risc-rust, wsfed-caep-rust and saml2-sp-rust; change all four together. `Client::sealed` holds the grants in progress (`State::pending` keeps only slot → started-at), `Client::rotated` holds the one-minute memo of a rotation, and `rotations` makes `rotate` single-flight per manage token. The receiver's `Index` is a `SealedIndex` with facets `person`, `email`, `idp_session` and `grant`. `default_ending_events` is unchanged (backwards compatibility); the extra events are an `end_on` opt-in. `docs/token-cache.md` is the contract. Key proofs are unchanged, and nothing here needs configuration.
 
 ## Tests

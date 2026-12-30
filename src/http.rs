@@ -11,8 +11,11 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use url::Url;
-use x509_parser::prelude::*;
+use crate::http_url::HttpUrl;
+use x509_cert::der::Decode;
+use x509_cert::ext::pkix::name::GeneralName;
+use x509_cert::ext::pkix::SubjectAltName;
+use x509_cert::Certificate;
 
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 
@@ -31,12 +34,9 @@ pub struct Answer {
 }
 
 pub fn send(raw_url: &str, method: &str, headers: &[(String, String)], body: Option<&str>, tls: &TlsOpt, code: &'static str) -> Result<Answer, Error> {
-    let url = Url::parse(raw_url).map_err(|_| fail(code, format!("{raw_url} is not an http(s) URL")))?;
-    if url.scheme() != "http" && url.scheme() != "https" {
-        return Err(fail(code, format!("{raw_url} is not an http(s) URL")));
-    }
-    let host = url.host_str().ok_or_else(|| fail(code, format!("{raw_url} is not an http(s) URL")))?;
-    let port = url.port_or_known_default().unwrap_or(80);
+    let url = HttpUrl::parse(raw_url).map_err(|_| fail(code, format!("{raw_url} is not an http(s) URL")))?;
+    let host = url.host_str();
+    let port = url.port_or_default();
     let mut stream = TcpStream::connect((host, port)).map_err(|err| fail(code, format!("{raw_url}: {err}")))?;
     stream.set_read_timeout(Some(Duration::from_secs(15))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(15))).ok();
@@ -70,10 +70,10 @@ fn tls_config(tls: &TlsOpt, code: &'static str) -> Result<Arc<ClientConfig>, Err
     Ok(Arc::new(config))
 }
 
-fn exchange<S: Read + Write>(stream: &mut S, url: &Url, method: &str, headers: &[(String, String)], body: Option<&str>, deadline: Instant, code: &'static str) -> Result<Answer, Error> {
-    let path = if url.path().is_empty() { "/" } else { url.path() };
+fn exchange<S: Read + Write>(stream: &mut S, url: &HttpUrl, method: &str, headers: &[(String, String)], body: Option<&str>, deadline: Instant, code: &'static str) -> Result<Answer, Error> {
+    let path = url.path();
     let target = format!("{path}{}", url.query().map(|q| format!("?{q}")).unwrap_or_default());
-    let host = url.host_str().unwrap_or("");
+    let host = url.host_str();
     let host_header = match url.port() {
         Some(port) => format!("{host}:{port}"),
         None => host.to_string(),
@@ -256,8 +256,8 @@ impl ServerCertVerifier for Pinned {
 }
 
 fn name_matches(der: &[u8], server_name: &ServerName<'_>) -> bool {
-    let Ok((_, cert)) = X509Certificate::from_der(der) else { return false };
-    let Ok(Some(sans)) = cert.subject_alternative_name() else { return false };
+    let Ok(cert) = Certificate::from_der(der) else { return false };
+    let Ok(Some((_, sans))) = cert.tbs_certificate().get_extension::<SubjectAltName>() else { return false };
     let host = match server_name {
         ServerName::DnsName(name) => name.as_ref().to_string(),
         ServerName::IpAddress(ip) => match ip {
@@ -266,16 +266,17 @@ fn name_matches(der: &[u8], server_name: &ServerName<'_>) -> bool {
         },
         _ => return false,
     };
-    for name in &sans.value.general_names {
+    for name in &sans.0 {
         match name {
-            GeneralName::DNSName(dns) if dns.eq_ignore_ascii_case(&host) => return true,
-            GeneralName::IPAddress(bytes) => {
+            GeneralName::DnsName(dns) if dns.as_str().eq_ignore_ascii_case(&host) => return true,
+            GeneralName::IpAddress(bytes) => {
+                let bytes = bytes.as_bytes();
                 if let Ok(ip) = host.parse::<std::net::IpAddr>() {
                     let raw: &[u8] = match ip {
                         std::net::IpAddr::V4(v4) => &v4.octets(),
                         std::net::IpAddr::V6(v6) => &v6.octets(),
                     };
-                    if raw == *bytes {
+                    if raw == bytes {
                         return true;
                     }
                 }

@@ -228,9 +228,15 @@ pub(super) fn deliver(state: &Mutex<Tx>, kind: &str, sub_id: Value, extra: Value
     let base = tx.base.clone();
     let mut event = Map::new();
     event.insert("event_timestamp".into(), json!(1));
+    // A test sets the SET's iat with `__iat` (seconds); it is now otherwise.
+    let mut iat = json!(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs());
     if let Some(extra) = extra.as_object() {
         for (key, value) in extra {
-            event.insert(key.clone(), value.clone());
+            if key == "__iat" {
+                iat = value.clone();
+            } else {
+                event.insert(key.clone(), value.clone());
+            }
         }
     }
     let token = jws(
@@ -238,7 +244,7 @@ pub(super) fn deliver(state: &Mutex<Tx>, kind: &str, sub_id: Value, extra: Value
             "iss": iss.unwrap_or(&base),
             "aud": aud.unwrap_or("my-app"),
             "jti": jti,
-            "iat": 1,
+            "iat": iat,
             "sub_id": sub_id,
             "events": {kind: event},
         }),
@@ -288,6 +294,8 @@ fn reads_subject_forms() {
     assert!(other.is_empty());
     let email = subject_of(&json!({"format": "email", "email": "A@x.com"}), "https://i");
     assert_eq!(email.get("email").and_then(|v| v.as_str()), Some("A@x.com"));
+    let opaque = subject_of(&json!({"format": "opaque", "id": "urn:uuid:b"}), "https://i");
+    assert_eq!(opaque.get("person").and_then(|v| v.as_str()), Some("urn:uuid:b"), "a bare opaque subject is the sub");
 }
 
 #[test]
@@ -771,4 +779,189 @@ fn without_on_unauthorized_a_401_is_a_failed_poll() {
     state.lock().unwrap().valid_token = "GNAP another".into();
     let err = receiver.poll_once().must_err();
     assert!(err.to_string().contains("401"), "{err}");
+}
+
+/// Every event of `default_ending_events` ends exactly the sign-ins of the
+/// person it names (#90), an event that is not on the list ends nothing, and
+/// one an application adds to `end_on` ends that person's sign-ins too.
+#[test]
+fn each_revoking_event_ends_exactly_the_persons_sign_ins() {
+    warm_keys();
+    let (_server, state, base) = start_transmitter();
+    let ended = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ended_cb = ended.clone();
+    let mut opt = ReceiverOpt::new(base.clone(), Arc::new(move |ids, _event| ended_cb.lock().unwrap().extend(ids.iter().cloned())));
+    opt.poll_interval_ms = 60_000;
+    opt.add_subjects = false;
+    opt.headers = Some(Arc::new(|_m, _u, _b| vec![("authorization".into(), "GNAP app-token".into())]));
+    let receiver = SignalsReceiver::new(opt).unwrap();
+    receiver.start().unwrap();
+    for (n, kind) in crate::default_ending_events().iter().enumerate() {
+        let person = format!("person-{n}");
+        receiver.track(sign_in(&format!("{person}-1"), &person));
+        receiver.track(sign_in(&format!("{person}-2"), &person));
+        receiver.track(sign_in(&format!("bystander-{n}"), &format!("bystander-{n}")));
+        ended.lock().unwrap().clear();
+        deliver(&state, kind, json!({"format": "iss_sub", "iss": base, "sub": person}), json!({}), rsa_key(), None, None);
+        receiver.poll_once().unwrap();
+        let mut gone = ended.lock().unwrap().clone();
+        gone.sort();
+        assert_eq!(gone, vec![format!("{person}-1"), format!("{person}-2")], "{kind}");
+    }
+    ended.lock().unwrap().clear();
+    receiver.track(sign_in("kept-1", "kept"));
+    deliver(&state, Events::ASSURANCE_LEVEL_CHANGE, json!({"format": "iss_sub", "iss": base, "sub": "kept"}), json!({}), rsa_key(), None, None);
+    receiver.poll_once().unwrap();
+    assert!(ended.lock().unwrap().is_empty());
+    assert!(receiver.tracked_sessions().iter().any(|one| one.local_id == "kept-1"));
+    receiver.stop();
+    assert!(!crate::default_ending_events().contains(&Events::CREDENTIAL_CHANGE.to_string()), "the default list is unchanged");
+    let ended = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ended_cb = ended.clone();
+    let mut opt = ReceiverOpt::new(base.clone(), Arc::new(move |ids, _event| ended_cb.lock().unwrap().extend(ids.iter().cloned())));
+    opt.poll_interval_ms = 60_000;
+    opt.add_subjects = false;
+    opt.headers = Some(Arc::new(|_m, _u, _b| vec![("authorization".into(), "GNAP app-token".into())]));
+    let mut end_on = crate::default_ending_events();
+    end_on.extend([Events::CREDENTIAL_CHANGE, Events::TOKEN_CLAIMS_CHANGE, Events::IDENTIFIER_CHANGED].map(str::to_string));
+    opt.end_on = Some(end_on);
+    let receiver = SignalsReceiver::new(opt).unwrap();
+    receiver.start().unwrap();
+    receiver.track(sign_in("opted-1", "opted"));
+    deliver(&state, Events::CREDENTIAL_CHANGE, json!({"format": "iss_sub", "iss": base, "sub": "opted"}), json!({}), rsa_key(), None, None);
+    receiver.poll_once().unwrap();
+    assert_eq!(ended.lock().unwrap().clone(), vec!["opted-1".to_string()]);
+    receiver.stop();
+}
+
+/// An account-wide event that names `{user, session}` ends every sign-in of
+/// the person; only CAEP session-revoked is narrowed to the session.
+fn ending_receiver(base: &str, ended: Arc<Mutex<Vec<String>>>) -> SignalsReceiver {
+    let mut opt = ReceiverOpt::new(base.to_string(), Arc::new(move |ids, _event| ended.lock().unwrap().extend(ids.iter().cloned())));
+    opt.poll_interval_ms = 60_000;
+    opt.add_subjects = false;
+    opt.headers = Some(Arc::new(|_m, _u, _b| vec![("authorization".into(), "GNAP app-token".into())]));
+    let receiver = SignalsReceiver::new(opt).unwrap();
+    receiver.start().unwrap();
+    receiver
+}
+
+#[test]
+fn an_account_wide_event_naming_only_a_session_ends_every_sign_in_of_its_owners() {
+    warm_keys();
+    let (_server, state, base) = start_transmitter();
+    let ended = Arc::new(Mutex::new(Vec::<String>::new()));
+    let receiver = ending_receiver(&base, ended.clone());
+    let at = |local: &str, who: &str, idp: &str| TrackedSession { idp_session: Some(idp.into()), ..sign_in(local, who) };
+    receiver.track(at("w-1", "wendy", "IDP-W1"));
+    receiver.track(at("w-2", "wendy", "IDP-W2"));
+    receiver.track(at("x-1", "xavier", "IDP-X1"));
+    deliver(&state, Events::ACCOUNT_DISABLED, json!({"format": "complex", "session": {"format": "opaque", "id": "IDP-W1"}}), json!({}), rsa_key(), None, None);
+    receiver.poll_once().unwrap();
+    let mut gone = ended.lock().unwrap().clone();
+    gone.sort();
+    assert_eq!(gone, vec!["w-1".to_string(), "w-2".to_string()], "every sign-in of the person who owns it");
+    ended.lock().unwrap().clear();
+    receiver.track(at("x-2", "xavier", "IDP-X2"));
+    deliver(&state, Events::SESSION_REVOKED, json!({"format": "complex", "session": {"format": "opaque", "id": "IDP-X1"}}), json!({}), rsa_key(), None, None);
+    receiver.poll_once().unwrap();
+    assert_eq!(ended.lock().unwrap().clone(), vec!["x-1".to_string()], "session-revoked narrows to the session");
+    receiver.stop();
+}
+
+#[test]
+fn a_late_set_ends_only_sign_ins_by_its_iat_plus_a_minute() {
+    warm_keys();
+    let (_server, state, base) = start_transmitter();
+    let ended = Arc::new(Mutex::new(Vec::<String>::new()));
+    let receiver = ending_receiver(&base, ended.clone());
+    receiver.track(sign_in("y-1", "yara"));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let subject = json!({"format": "iss_sub", "iss": base, "sub": "yara"});
+    deliver(&state, Events::ACCOUNT_DISABLED, subject.clone(), json!({"__iat": now - 120}), rsa_key(), None, None);
+    receiver.poll_once().unwrap();
+    assert!(ended.lock().unwrap().is_empty(), "signed in 120 s after the iat: kept");
+    receiver.track(sign_in("y-1", "yara"));
+    deliver(&state, Events::ACCOUNT_DISABLED, subject, json!({"__iat": now - 30}), rsa_key(), None, None);
+    receiver.poll_once().unwrap();
+    assert_eq!(ended.lock().unwrap().clone(), vec!["y-1".to_string()], "30 s after the iat: ended, and a re-track keeps the sign-in time");
+    ended.lock().unwrap().clear();
+    receiver.track(sign_in("y-2", "yara"));
+    deliver(&state, Events::ACCOUNT_DISABLED, json!({"format": "iss_sub", "iss": base, "sub": "yara"}), json!({"__iat": 1e300}), rsa_key(), None, None);
+    receiver.poll_once().unwrap();
+    assert_eq!(ended.lock().unwrap().clone(), vec!["y-2".to_string()], "an iat that is not a valid time is the arrival");
+    receiver.stop();
+}
+
+#[test]
+fn a_sign_in_tracked_again_while_the_callback_runs_stays_followed() {
+    warm_keys();
+    let (_server, state, base) = start_transmitter();
+    let ended = Arc::new(Mutex::new(Vec::<String>::new()));
+    let slot: Arc<Mutex<Option<SignalsReceiver>>> = Arc::new(Mutex::new(None));
+    let (ended_cb, slot_cb) = (ended.clone(), slot.clone());
+    let mut opt = ReceiverOpt::new(base.to_string(), Arc::new(move |ids: &[String], _event: &mut SignalEvent| {
+        let first = ended_cb.lock().unwrap().is_empty();
+        ended_cb.lock().unwrap().extend(ids.iter().cloned());
+        // The person signs in again under the same local id meanwhile.
+        if first {
+            if let Some(receiver) = slot_cb.lock().unwrap().as_ref() {
+                receiver.track(sign_in("z-1", "zed"));
+            }
+        }
+    }));
+    opt.poll_interval_ms = 60_000;
+    opt.add_subjects = false;
+    opt.headers = Some(Arc::new(|_m, _u, _b| vec![("authorization".into(), "GNAP app-token".into())]));
+    let receiver = SignalsReceiver::new(opt).unwrap();
+    receiver.start().unwrap();
+    *slot.lock().unwrap() = Some(receiver.clone());
+    receiver.track(sign_in("z-1", "zed"));
+    receiver.track(sign_in("z-2", "zed"));
+    let subject = json!({"format": "iss_sub", "iss": base, "sub": "zed"});
+    deliver(&state, Events::ACCOUNT_DISABLED, subject.clone(), json!({}), rsa_key(), None, None);
+    receiver.poll_once().unwrap();
+    ended.lock().unwrap().clear();
+    deliver(&state, Events::ACCOUNT_DISABLED, subject, json!({}), rsa_key(), None, None);
+    receiver.poll_once().unwrap();
+    assert_eq!(ended.lock().unwrap().clone(), vec!["z-1".to_string()], "the re-tracked sign-in is still followed; the other was forgotten");
+    slot.lock().unwrap().take();
+    receiver.stop();
+}
+
+#[test]
+fn a_signal_event_never_prints_the_sessions_it_ended() {
+    let event = SignalEvent { event_type: "e".into(), payload: json!({}), subject: serde_json::Map::from_iter([("person".to_string(), json!("secret-sub"))]), jti: "j1".into(), sessions: vec!["local-session-1".into()], ended: true, iat: None, txn: None };
+    let printed = format!("{event:?}");
+    assert!(!printed.contains("local-session-1") && !printed.contains("secret-sub"), "{printed}");
+    assert!(printed.contains("1 redacted") && printed.contains("person"), "{printed}");
+}
+
+#[test]
+fn an_account_wide_event_naming_a_session_ends_every_sign_in_of_the_person() {
+    warm_keys();
+    let (_server, state, base) = start_transmitter();
+    let ended = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ended_cb = ended.clone();
+    let mut opt = ReceiverOpt::new(base.clone(), Arc::new(move |ids, _event| ended_cb.lock().unwrap().extend(ids.iter().cloned())));
+    opt.poll_interval_ms = 60_000;
+    opt.add_subjects = false;
+    opt.headers = Some(Arc::new(|_m, _u, _b| vec![("authorization".into(), "GNAP app-token".into())]));
+    let receiver = SignalsReceiver::new(opt).unwrap();
+    receiver.start().unwrap();
+    let at = |local: &str, idp: &str| TrackedSession { idp_session: Some(idp.into()), ..sign_in(local, "hank") };
+    receiver.track(at("h-1", "IDP-1"));
+    receiver.track(at("h-2", "IDP-2"));
+    let subject = json!({"format": "complex", "user": {"format": "iss_sub", "iss": base, "sub": "hank"}, "session": {"format": "opaque", "id": "IDP-1"}});
+    deliver(&state, Events::SESSION_REVOKED, subject.clone(), json!({}), rsa_key(), None, None);
+    receiver.poll_once().unwrap();
+    assert_eq!(ended.lock().unwrap().clone(), vec!["h-1".to_string()], "session-revoked: the one session");
+    receiver.track(at("h-1", "IDP-1"));
+    ended.lock().unwrap().clear();
+    deliver(&state, Events::ACCOUNT_DISABLED, subject, json!({}), rsa_key(), None, None);
+    receiver.poll_once().unwrap();
+    let mut gone = ended.lock().unwrap().clone();
+    gone.sort();
+    assert_eq!(gone, vec!["h-1".to_string(), "h-2".to_string()], "account-disabled: every sign-in");
+    receiver.stop();
 }

@@ -26,7 +26,7 @@ let started = client.request_grant()?;
 let done = client.finish_redirect(query, &[started.pending.as_ref().unwrap().id.clone()])?;
 ```
 
-`request_grant` returns a redirect and a pending grant. `finish_redirect` checks the interaction hash against grants this process started, then continues the grant with the key proof. Pass the pending ids this browser was given.
+`request_grant` returns a redirect and a pending grant. `finish_redirect` checks the interaction hash against grants this process started, then continues the grant with the key proof. Pass the pending ids this browser was given. A pending id is 32 random bytes (base64url) and is independent of the interaction nonce, which stays inside the library.
 
 `Client::resolve` loads the same document without starting a grant.
 
@@ -35,6 +35,7 @@ let done = client.finish_redirect(query, &[started.pending.as_ref().unwrap().id.
 The library is meant to be shared by every request thread of a web application.
 
 - **`Client` is `Send + Sync`.** Build it once at start-up and share it, for example as `Arc<Client>`; every method takes `&self`. Grants in progress, the hashes already used and the discovered metadata are behind one lock. Never build a `Client` per request: grants in progress live in the instance that started them.
+- **A push finish carries a token of its own.** With `finishMethod` `push`, `finish.uri` gets a `gnap_push` query parameter (`PUSH_TOKEN_PARAM`), a random 32-byte value for each grant. Pass its value with the body to `finish_push_at`, which compares only that grant. `finish_push` without it still works, and compares every grant in progress, outside the lock.
 - **A finish is consumed once.** Of any number of concurrent `finish_redirect` or `finish_push` calls carrying the same `hash` and `interact_ref`, exactly one continues the grant; the rest fail with `validation`. The match, the removal of the grant in progress and the record of the hash are one critical section.
 - **`finish_redirect` and `finish_push` block.** They make the continuation request on the caller's thread, and they SLEEP there for the continuation's `wait` and for each `too_fast` answer, never longer in all than `maxWaitSec`. So do `request_grant`, `request_client_grant`, `rotate`, `revoke` and `call`, which wait on the network. In an async server, call them from `spawn_blocking` (or the runtime's equivalent).
 - **Grants in progress are capped at 1000**; past that, the oldest is dropped.
@@ -66,6 +67,10 @@ The receiver tells the transmitter which people it cares about (SSF 1.0 §8.1.3.
 - **The PEP's events:** with an embedded PEP that wants policy events, `start` also adds the application, `{format: opaque, id: <application>}`, first and never removes it. A stream that names people carries only events about them, and `pep-policies-changed` is about the application (the `application` member of its subject).
 - **Expired sign-ins:** a tracked sign-in that expires without being untracked keeps its person subscribed until another of their sign-ins ends.
 - **The demo:** it tracks every sign-in, not only the first, by the id its session cookie names.
+
+## Token and grant state
+
+The grants in progress and the receiver's followed sign-ins are sealed in memory (AES-256-GCM under a random key held only in this process, in slots that are HMACs of their ids). Concurrent rotations of one grant rotate once. `Debug` never prints a token. The events that end sign-ins by default are unchanged. Nothing new needs configuring. Every default and option is in [Token and grant state security](docs/token-cache.md).
 
 ## Signature and encryption algorithms
 

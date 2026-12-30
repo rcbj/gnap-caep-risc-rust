@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 
-use crate::codec::{b64std, b64url, dump, sha256};
+use crate::codec::{b64std, b64url, sha256};
 use crate::error::Error;
-use crate::keys::{sign, ClientKey};
+use crate::keys::{sign, sign_compact, ClientKey};
 use crate::urlutil::href;
 use rand::Rng;
 use serde_json::{Map, Value};
@@ -68,26 +68,23 @@ pub fn sign_request(key: &ClientKey, method: &str, raw_url: &str, headers: &Hash
 }
 
 pub fn detached_jws(key: &ClientKey, method: &str, raw_url: &str, body: Option<&str>, token: Option<&str>) -> Result<String, Error> {
-    let encoded = binding_header(key, "gnap-binding-jwsd", method, raw_url, token)?;
+    let header = binding_header(key, "gnap-binding-jwsd", method, raw_url, token)?;
     let payload = match body {
-        Some(body) if !body.is_empty() => b64url(&sha256(body.as_bytes())),
-        _ => String::new(),
+        Some(body) if !body.is_empty() => sha256(body.as_bytes()).to_vec(),
+        _ => Vec::new(),
     };
-    let signature = sign(key, format!("{encoded}.{payload}").as_bytes())?;
-    Ok(format!("{encoded}.{payload}.{}", b64url(&signature)))
+    sign_compact(key, &header, &payload)
 }
 
 /// The `jws` proof (RFC 9635 section 7.3.4): the request body becomes the
 /// compact JWS of the JSON request (`application/jose`), `typ`
 /// `gnap-binding-jws`. A request without a body is signed as `jwsd`.
 pub fn attached_jws(key: &ClientKey, method: &str, raw_url: &str, body: &str, token: Option<&str>) -> Result<String, Error> {
-    let encoded = binding_header(key, "gnap-binding-jws", method, raw_url, token)?;
-    let payload = b64url(body.as_bytes());
-    let signature = sign(key, format!("{encoded}.{payload}").as_bytes())?;
-    Ok(format!("{encoded}.{payload}.{}", b64url(&signature)))
+    let header = binding_header(key, "gnap-binding-jws", method, raw_url, token)?;
+    sign_compact(key, &header, body.as_bytes())
 }
 
-fn binding_header(key: &ClientKey, typ: &str, method: &str, raw_url: &str, token: Option<&str>) -> Result<String, Error> {
+fn binding_header(key: &ClientKey, typ: &str, method: &str, raw_url: &str, token: Option<&str>) -> Result<Map<String, Value>, Error> {
     let mut header = Map::new();
     header.insert("alg".into(), Value::String(key.alg.clone()));
     header.insert("created".into(), Value::from(SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)));
@@ -100,7 +97,7 @@ fn binding_header(key: &ClientKey, typ: &str, method: &str, raw_url: &str, token
             header.insert("ath".into(), Value::String(b64url(&sha256(token.as_bytes()))));
         }
     }
-    Ok(b64url(dump(&Value::Object(header))?.as_bytes()))
+    Ok(header)
 }
 
 fn sf(value: &str) -> String {

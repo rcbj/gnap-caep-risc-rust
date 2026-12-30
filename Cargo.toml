@@ -1,6 +1,6 @@
 [package]
 name = "gnap-caep-risc"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
@@ -14,10 +14,14 @@ keywords = ["gnap", "caep", "risc", "oauth", "ssf"]
 categories = ["authentication"]
 
 [dependencies]
+# The token cache (src/token_cache.rs, shared with the sibling libraries):
+# AES-256-GCM, HMAC-SHA-256, and keys and plaintexts wiped when dropped.
+aes-gcm = { version = "0.11", features = ["zeroize"] }
 base64 = "0.23"
 const-oid = "0.10"
 # Signature verification of every algorithm iya-sts signs with (src/sigalg.rs).
 ed25519-dalek = "3"
+hmac = "0.13"
 # The only Ed448 implementation on the signature 3 / RustCrypto 0.14 generation
 # is a pre-release; pinned exactly so a later pre-release is a deliberate update.
 ed448-goldilocks = { version = "=0.14.0-pre.15", features = ["signing"] }
@@ -31,15 +35,29 @@ slh-dsa = "0.2.0"
 pkcs8 = { version = "0.11", features = ["pem"] }
 rand = "0.10"
 rsa = { version = "0.10", features = ["pkcs1v15", "encoding"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# TLS on aws-lc-rs, named on every configuration (src/tlsprovider.rs);
+# building it needs cmake and a C compiler.
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = { version = "0.11", features = ["oid"] }
 signature = "3"
 url = "2"
+# The standard JOSE library (MIT OR Apache-2.0) on its RustCrypto backends,
+# never OpenSSL (josekit needs a Rust backend for every algorithm it has,
+# used here or not): src/joseprovider.rs routes every row of the algorithm table
+# (src/cryptotable.rs) marked `standard` to it; anyhow carries the errors of
+# josekit's traits that this crate implements for the `iya` rows.
+josekit = { version = "=0.11.1", default-features = false, features = ["aes-cbc-hmac-rustcrypto", "aes-gcm-rustcrypto", "aes-kw-rustcrypto", "ec-rustcrypto", "ed25519-dalek", "ed448-goldilocks-plus", "hmac-rustcrypto", "pbkdf2-rustcrypto", "rsa-rustcrypto", "x25519-dalek", "x448-goldilocks-plus"] }
+anyhow = "1"
 x509-parser = "0.18"
+zeroize = "1"
 # The embedded iya-sts PEP (the `pep` feature; iya-sts#1206).
 iya-pep = { version = "0.1.0", optional = true }
+
+# The token cache's opt-in hardening helper (setrlimit, prctl, mlockall).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [features]
 # The embedded iya-sts PEP in `central` mode: every decision is an AuthZEN

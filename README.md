@@ -10,6 +10,8 @@ The private key stays in this process. The same `gnap.json` shape as the Python 
 docker build --target test .
 ```
 
+TLS is rustls on the aws-lc-rs provider, preferring the hybrid post-quantum key exchange X25519MLKEM768 (X25519 is still offered). Building aws-lc-rs needs **cmake and a C compiler** (and NASM on Windows); the Dockerfile installs cmake, and the Rust image carries gcc. The library names this provider on every TLS configuration it builds (`src/tlsprovider.rs`), so an application that links another rustls provider, or installs a different process default, does not change it.
+
 The `test` stage runs `cargo test`, then `cargo test --all-features`, in `rust:1-bookworm`. GitHub Actions uses that command. Do not run Cargo on the host. The demo image does not run the suite.
 
 With every feature, the suite also drives the demo's two PEP-protected pages through its real routes (`src/bin/demo.rs`, `mod tests::protected`): a `local` PEP holds the demo application's own policy (`src/tests/demo_orders_policy.xml`, the XACML iya-sts stores for the install script's ALFA) against a stub realm whose PIP answers `attr1` per person. A signed-in person with `attr1=abc123` and an `acr` gets 200 on `GET /attribute-protected` and `GET /orders/42`; `attr1` another value or absent gets 403 on `/attribute-protected`; `POST /orders/42` is 403; a sign-in without an `acr` gets 403 on `GET /orders/42`; signed out, both are 401. Each status is checked against the decision's `http_status()`.
@@ -24,7 +26,7 @@ let started = client.request_grant()?;
 let done = client.finish_redirect(query, &[started.pending.as_ref().unwrap().id.clone()])?;
 ```
 
-`request_grant` returns a redirect and a pending grant. `finish_redirect` checks the interaction hash against grants this process started, then continues the grant with the key proof. Pass the pending ids this browser was given.
+`request_grant` returns a redirect and a pending grant. `finish_redirect` checks the interaction hash against grants this process started, then continues the grant with the key proof. Pass the pending ids this browser was given. A pending id is 32 random bytes (base64url) and is independent of the interaction nonce, which stays inside the library.
 
 `Client::resolve` loads the same document without starting a grant.
 
@@ -33,6 +35,7 @@ let done = client.finish_redirect(query, &[started.pending.as_ref().unwrap().id.
 The library is meant to be shared by every request thread of a web application.
 
 - **`Client` is `Send + Sync`.** Build it once at start-up and share it, for example as `Arc<Client>`; every method takes `&self`. Grants in progress, the hashes already used and the discovered metadata are behind one lock. Never build a `Client` per request: grants in progress live in the instance that started them.
+- **A push finish carries a token of its own.** With `finishMethod` `push`, `finish.uri` gets a `gnap_push` query parameter (`PUSH_TOKEN_PARAM`), a random 32-byte value for each grant. Pass its value with the body to `finish_push_at`, which compares only that grant. `finish_push` without it still works, and compares every grant in progress, outside the lock.
 - **A finish is consumed once.** Of any number of concurrent `finish_redirect` or `finish_push` calls carrying the same `hash` and `interact_ref`, exactly one continues the grant; the rest fail with `validation`. The match, the removal of the grant in progress and the record of the hash are one critical section.
 - **`finish_redirect` and `finish_push` block.** They make the continuation request on the caller's thread, and they SLEEP there for the continuation's `wait` and for each `too_fast` answer, never longer in all than `maxWaitSec`. So do `request_grant`, `request_client_grant`, `rotate`, `revoke` and `call`, which wait on the network. In an async server, call them from `spawn_blocking` (or the runtime's equivalent).
 - **Grants in progress are capped at 1000**; past that, the oldest is dropped.
@@ -65,9 +68,13 @@ The receiver tells the transmitter which people it cares about (SSF 1.0 §8.1.3.
 - **Expired sign-ins:** a tracked sign-in that expires without being untracked keeps its person subscribed until another of their sign-ins ends.
 - **The demo:** it tracks every sign-in, not only the first, by the id its session cookie names.
 
+## Token and grant state
+
+The grants in progress and the receiver's followed sign-ins are sealed in memory (AES-256-GCM under a random key held only in this process, in slots that are HMACs of their ids). Concurrent rotations of one grant rotate once. `Debug` never prints a token. The events that end sign-ins by default are unchanged. Nothing new needs configuring. Every default and option is in [Token and grant state security](docs/token-cache.md).
+
 ## Signature and encryption algorithms
 
-What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md). The classical algorithms are done by josekit, the standard Rust JOSE library (on RustCrypto, without OpenSSL); the post-quantum and hybrid ones, which josekit does not have yet, by this crate's own code behind josekit's traits. [Which library does the work](docs/algorithms.md#which-library-does-the-work) has the table.
 
 ## Credentials
 

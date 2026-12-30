@@ -2,13 +2,15 @@
 # The demo image below does not run it.
 FROM rust:1-bookworm AS test
 # python3 and openssl run scripts/trust_chain.py in src/tests/trust_chain.rs.
-RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl && rm -rf /var/lib/apt/lists/*
+# cmake and a C compiler (gcc is in the image) build aws-lc-rs, the TLS provider.
+RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl cmake && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
 # The default build (a pep section refused), then every feature (the embedded PEP, local mode).
 RUN cargo test && cargo test --all-features
 
 FROM rust:1-bookworm AS build
+RUN apt-get update && apt-get install -y --no-install-recommends cmake && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 # Only what the binary is compiled from, so a new trust chain in demo/ does not rebuild it.
 COPY Cargo.toml Cargo.lock ./
@@ -28,7 +30,7 @@ COPY scripts scripts
 # Chromium is the one this Playwright version drives) plus the matching Python
 # package, which the image does not carry. Only the live UI run builds it
 # (`--target ui-browser`); nothing on the host is installed.
-FROM mcr.microsoft.com/playwright/python:v1.65.3-noble AS ui-browser
+FROM mcr.microsoft.com/playwright/python:v1.66.1-noble AS ui-browser
 RUN pip3 install --no-cache-dir --break-system-packages playwright==1.49.0
 WORKDIR /ui
 COPY scripts/live_ui_browser.py live_ui_browser.py

@@ -51,11 +51,15 @@ fn id_jwk() -> Value {
 }
 
 fn id_token(issuer: &str, aud: &str, sub: &str) -> String {
+    id_token_verified(issuer, aud, sub, true)
+}
+
+fn id_token_verified(issuer: &str, aud: &str, sub: &str, email_verified: bool) -> String {
     let header = b64url(br#"{"alg":"RS256","kid":"id1","typ":"JWT"}"#);
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
     let payload = b64url(serde_json::to_string(&json!({
         "iss": issuer, "aud": aud, "sub": sub, "exp": now + 600, "iat": now,
-        "email": format!("{sub}@example.com"), "sid": "sess-1", "name": "Ada",
+        "email": format!("{sub}@example.com"), "email_verified": email_verified, "sid": "sess-1", "name": "Ada",
     })).unwrap().as_bytes());
     let signing = format!("{header}.{payload}");
     let sig = SigningKey::<Sha256>::new(id_key().clone()).sign(signing.as_bytes()).to_vec();
@@ -75,7 +79,7 @@ fn material(name: &str, dns: &[&str], ips: &[IpAddr]) -> Material {
     for ip in ips {
         params.subject_alt_names.push(SanType::IpAddress(*ip));
     }
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let cert = params.self_signed(&key).unwrap();
     Material { cert_pem: cert.pem(), key_pem: key.serialize_pem(), cert_der: cert.der().as_ref().to_vec(), key_der: key.serialize_der() }
 }
@@ -240,7 +244,8 @@ fn dispatch(stub: &Stub, method: &str, path: &str, headers: &HashMap<String, Str
         let iss_sub = behavior.iss_sub.clone().unwrap_or(sub.clone());
         let bearer = behavior.bearer;
         drop(behavior);
-        let token = id_token(&stub.base, &aud, &sub);
+        // A person whose name starts "unverified" has an unverified email.
+        let token = id_token_verified(&stub.base, &aud, &sub, !sub.starts_with("unverified"));
         let value = if asked["interact_ref"].as_str().is_some_and(|r| r.starts_with("as-")) { format!("access-{sub}") } else { "access-1".to_string() };
         let mut access = json!({
             "value": value,
@@ -471,6 +476,10 @@ impl ClientCertVerifier for AllowAny {
 }
 
 fn client(stub: &Stub, proof: &str) -> Client {
+    client_finishing(stub, proof, "redirect")
+}
+
+fn client_finishing(stub: &Stub, proof: &str, finish_method: &str) -> Client {
     let body = json!({
         "grantEndpoint": format!("{}/gnap", stub.base),
         "idTokenIssuer": stub.base,
@@ -483,7 +492,7 @@ fn client(stub: &Stub, proof: &str) -> Client {
         "privateKey": stub.client_key,
         "certificate": stub.client_cert,
         "finishUri": "http://127.0.0.1:3000/callback",
-        "finishMethod": "redirect",
+        "finishMethod": finish_method,
         "tlsCa": stub.server_cert,
     });
     Client::new(Client::resolve(&body, std::path::Path::new(".")).unwrap())
@@ -787,6 +796,25 @@ fn concurrency_many_users_sign_in_at_once_each_with_their_own_grant() {
     }
 }
 
+/// An email is taken only when the provider says it is verified.
+#[test]
+fn an_email_is_taken_only_when_verified() {
+    let stub = start_server();
+    let gnap = client(&stub, "httpsig");
+    for (user, email) in [("verified-ann", Some("verified-ann@example.com")), ("unverified-bo", None)] {
+        let pending = gnap.request_grant().unwrap().pending.unwrap();
+        let iref = format!("as-{user}");
+        let digest = finish_hash(&pending.client_nonce, &iref, &format!("{}/gnap", stub.base));
+        let finished = gnap.finish_redirect(format!("hash={digest}&interact_ref={iref}"), &[pending.id.as_str()]).unwrap();
+        assert_eq!(finished.grant.subject.as_ref().unwrap().email.as_deref(), email, "{user}");
+    }
+    let claims = |value: Value| json!({"email_verified": value}).as_object().unwrap().clone();
+    assert!(crate::subject::email_verified(&claims(json!(true))));
+    for not in [json!("true"), json!(1), json!(false), json!(null)] {
+        assert!(!crate::subject::email_verified(&claims(not.clone())), "{not}");
+    }
+}
+
 /// A finish carrying another browser's pending id is refused, even while that browser's own
 /// finish runs concurrently.
 #[test]
@@ -871,4 +899,93 @@ fn concurrency_the_shared_types_are_send_and_sync() {
     fn shared<T: Send + Sync>() {}
     shared::<Client>();
     shared::<crate::SignalsReceiver>();
+}
+
+// ---- the token cache (#90): sealed grants in progress, one rotation, redaction ----
+
+/// A finished sign-in, through the redirect, for `iref`.
+fn signed_in(gnap: &Client, stub: &Stub, iref: &str) -> crate::Grant {
+    let (result, request) = started(gnap, stub);
+    let query = finish_query(stub, &request, iref);
+    gnap.finish_redirect(query, &[result.pending.as_ref().unwrap().id.as_str()]).unwrap().grant
+}
+
+#[test]
+fn concurrency_concurrent_rotations_of_one_grant_rotate_once() {
+    let stub = start_server();
+    let gnap = Arc::new(client(&stub, "httpsig"));
+    let grant = signed_in(&gnap, &stub, "rotate-once");
+    let before = stub.seen.lock().unwrap().iter().filter(|c| c.url == "/token/grant-9").count();
+    let (g, held) = (gnap.clone(), grant.clone());
+    let answers = together(8, move |_| g.rotate(&held).map(|next| next.access_token));
+    assert!(answers.iter().all(|a| a.as_ref().ok().map(String::as_str) == Some("access-2")), "{answers:?}");
+    let after = stub.seen.lock().unwrap().iter().filter(|c| c.url == "/token/grant-9").count();
+    assert_eq!(after - before, 1, "eight callers, one rotation");
+    // A caller still holding the grant from before gets the rotated one.
+    assert_eq!(gnap.rotate(&grant).unwrap().access_token, "access-2");
+    assert_eq!(stub.seen.lock().unwrap().iter().filter(|c| c.url == "/token/grant-9").count(), after);
+}
+
+#[test]
+fn grants_in_progress_and_tokens_are_never_printed() {
+    let stub = start_server();
+    let gnap = client(&stub, "httpsig");
+    let started = gnap.request_grant().unwrap();
+    let pending = started.pending.unwrap();
+    let printed = format!("{pending:?}");
+    for secret in [&pending.client_nonce, &pending.continuation.access_token] {
+        assert!(!printed.contains(secret.as_str()), "{printed}");
+    }
+    // The handle an application keeps is not the nonce of the finish hash.
+    assert_ne!(pending.id, pending.client_nonce);
+    assert_eq!(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&pending.id).unwrap().len(), 32);
+    let sent = stub.seen.lock().unwrap().iter().rev().find(|c| c.method == "POST" && c.url == "/gnap").map(|c| c.body.clone()).unwrap();
+    let request: Value = serde_json::from_str(&sent).unwrap();
+    assert_eq!(request["interact"]["finish"]["nonce"].as_str(), Some(pending.client_nonce.as_str()));
+    assert!(!sent.contains(&pending.id), "the id never goes on the wire");
+    assert!(!printed.contains(&pending.id));
+    // Every public field of the grant in progress, and its Debug output,
+    // leave the nonce out.
+    let public = format!("{} {} {:?} {} {:?}", pending.id, pending.server_nonce, pending.continuation, pending.grant_endpoint, pending.expected_sub);
+    assert!(!public.contains(&pending.client_nonce), "{public}");
+    let grant = signed_in(&gnap, &stub, "printed");
+    let printed = format!("{grant:?}");
+    for secret in [&grant.access_token, &grant.manage.as_ref().unwrap().access_token, &grant.continuation.as_ref().unwrap().access_token] {
+        assert!(!printed.contains(secret.as_str()), "{printed}");
+    }
+    assert!(printed.contains("[redacted]"));
+}
+
+#[test]
+fn the_default_client_works_with_every_opt_in_off() {
+    // No key provider, no shared store, no receiver: start, finish, rotate, revoke.
+    let stub = start_server();
+    let gnap = client(&stub, "httpsig");
+    let grant = signed_in(&gnap, &stub, "defaults");
+    let next = gnap.rotate(&grant).unwrap();
+    gnap.revoke(&next).unwrap();
+}
+
+#[test]
+fn a_push_finish_names_its_grant_by_a_token_of_its_own() {
+    let stub = start_server();
+    let gnap = client_finishing(&stub, "httpsig", "push");
+    let (first, request) = started(&gnap, &stub);
+    let (second, _) = started(&gnap, &stub);
+    let uri = url::Url::parse(request["interact"]["finish"]["uri"].as_str().unwrap()).unwrap();
+    assert_eq!(uri.path(), "/callback");
+    let token = uri.query_pairs().find(|(k, _)| k == crate::PUSH_TOKEN_PARAM).map(|(_, v)| v.to_string()).unwrap();
+    let pending = first.pending.as_ref().unwrap();
+    assert_eq!(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&token).unwrap().len(), 32);
+    assert!(token != pending.id && token != pending.client_nonce, "independent of the id and the nonce");
+    assert_ne!(token, second.pending.as_ref().unwrap().push_token);
+    assert!(!format!("{pending:?}").contains(&token));
+    let digest = finish_hash(request["interact"]["finish"]["nonce"].as_str().unwrap(), "ref-p", &format!("{}/gnap", stub.base));
+    let other = second.pending.as_ref().unwrap().push_token.clone();
+    let err = gnap.finish_push_at(&other, &json!({"hash": digest, "interact_ref": "ref-p"})).must_err();
+    assert!(err.to_string().contains("not a sign-in"), "another grant's token compares only that grant: {err}");
+    let done = gnap.finish_push_at(&token, &json!({"hash": digest, "interact_ref": "ref-p"})).unwrap();
+    assert_eq!(done.grant.access_token, "access-1");
+    let again = gnap.finish_push_at(&token, &json!({"hash": digest, "interact_ref": "ref-p"})).must_err();
+    assert!(again.to_string().contains("already used"), "{again}");
 }

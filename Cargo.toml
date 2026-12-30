@@ -31,7 +31,9 @@ slh-dsa = "0.2.0"
 pkcs8 = { version = "0.11", features = ["pem"] }
 rand = "0.10"
 rsa = { version = "0.10", features = ["pkcs1v15", "encoding"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# TLS on aws-lc-rs, named on every configuration (src/tlsprovider.rs);
+# building it needs cmake and a C compiler.
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = { version = "0.11", features = ["oid"] }

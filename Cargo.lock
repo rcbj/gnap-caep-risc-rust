@@ -735,6 +735,7 @@ dependencies = [
  "ed25519-dalek",
  "ed448-goldilocks",
  "hmac",
+ "http",
  "iya-pep",
  "josekit",
  "k256",

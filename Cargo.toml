@@ -70,6 +70,8 @@ local = ["pep", "iya-pep/local"]
 rcgen = "0.14"
 # The differential test of src/http_url.rs, which stands where url stood.
 url = "2"
+# Its cross-check against http::Uri, what ureq 3 parses a URL into.
+http = "1"
 
 # Dependencies optimised in debug and test builds: ML-DSA, SLH-DSA and RSA
 # key generation are slow unoptimised. A dependent crate ignores this.

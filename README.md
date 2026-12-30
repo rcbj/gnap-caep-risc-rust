@@ -72,6 +72,18 @@ The receiver tells the transmitter which people it cares about (SSF 1.0 §8.1.3.
 
 The grants in progress and the receiver's followed sign-ins are sealed in memory (AES-256-GCM under a random key held only in this process, in slots that are HMACs of their ids). Concurrent rotations of one grant rotate once. `Debug` never prints a token. The events that end sign-ins by default are unchanged. Nothing new needs configuring. Every default and option is in [Token and grant state security](docs/token-cache.md).
 
+## URLs
+
+Every URL this library reads, compares or dials (an issuer, a metadata or endpoint URL, a redirect or callback URL) must be an absolute `http://` or `https://` URL with a host. Since 0.3.0 (0.5.0 for oidc-caep-risc) the library parses URLs itself, and it refuses some forms that it used to accept:
+
+- **A host with non-ASCII characters (IDNA).** Give an internationalised domain name in its A-label (punycode) form: `https://xn--bcher-kva.example/`, not `https://bücher.example/`.
+- **A host ending in a dot**, such as `https://example.com./` or `http://localhost./`.
+- **An IPv4 address in shorthand, hex or octal**, such as `http://127.1/`, `http://2130706433/`, `http://0x7f.0.0.1/` or `http://0177.0.0.1/`. Write it as four decimal parts, `http://127.0.0.1/`.
+- **Userinfo**, such as `https://user:pass@host/`.
+- **Whitespace, control characters or a backslash** anywhere in the URL.
+
+Every other URL is read as before. An IPv6 literal (`http://[::1]:8080/`) is accepted.
+
 ## Signature and encryption algorithms
 
 What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md). The classical algorithms are done by josekit, the standard Rust JOSE library (on RustCrypto, without OpenSSL); the post-quantum and hybrid ones, which josekit does not have yet, by this crate's own code behind josekit's traits. [Which library does the work](docs/algorithms.md#which-library-does-the-work) has the table.

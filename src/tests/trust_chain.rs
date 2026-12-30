@@ -47,13 +47,13 @@ fn ca_params(name: &str) -> CertificateParams {
 }
 
 fn self_signed_ca(name: &str) -> Ca {
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let params = ca_params(name);
     Ca { cert: params.self_signed(&key).unwrap(), key, params }
 }
 
 fn ca_under(name: &str, parent: &Ca) -> Ca {
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let params = ca_params(name);
     Ca { cert: params.signed_by(&key, &Issuer::from_params(&parent.params, &parent.key)).unwrap(), key, params }
 }
@@ -74,7 +74,7 @@ fn leaf(issuer: &Ca, dns: &[&str], ips: &[IpAddr]) -> Leaf {
         params.subject_alt_names.push(SanType::IpAddress(*ip));
     }
     params.is_ca = IsCa::NoCa;
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let cert = params.signed_by(&key, &Issuer::from_params(&issuer.params, &issuer.key)).unwrap();
     Leaf { cert, key }
 }
@@ -250,7 +250,7 @@ fn every_block_of_the_file_is_an_anchor() {
 }
 
 fn chain_unrelated() -> String {
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     ca_params("another Root CA").self_signed(&key).unwrap().pem()
 }
 
@@ -274,7 +274,7 @@ fn a_forged_leaf_followed_by_the_real_cas_is_refused() {
     let refused = get(&format!("https://127.0.0.1:{port}/x"), &pem);
     assert!(refused.is_err(), "a forged leaf before the real CAs was accepted");
     // The forger's leaf alone, self-signed, is refused as well.
-    let alone_key = KeyPair::generate().unwrap();
+    let alone_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
     params.subject_alt_names.push(SanType::IpAddress(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
     let alone = Leaf { cert: params.self_signed(&alone_key).unwrap(), key: alone_key };

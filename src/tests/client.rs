@@ -75,7 +75,7 @@ fn material(name: &str, dns: &[&str], ips: &[IpAddr]) -> Material {
     for ip in ips {
         params.subject_alt_names.push(SanType::IpAddress(*ip));
     }
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let cert = params.self_signed(&key).unwrap();
     Material { cert_pem: cert.pem(), key_pem: key.serialize_pem(), cert_der: cert.der().as_ref().to_vec(), key_der: key.serialize_der() }
 }

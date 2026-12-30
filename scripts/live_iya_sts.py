@@ -501,6 +501,10 @@ class Driver:
         body = {"action": "allow", "right": rights}
         if view.get("subject"):
             body["subject"] = "yes"
+        # The approval names what it approves: the view's digest of what the page drew, which iya-sts
+        # compares with the request as it is now and refuses (409) where they differ.
+        if view.get("shown"):
+            body["shown"] = view["shown"]
         posted, post_headers, post_body = self.post_json(
             f"{self.sts_origin}/gnap-api/approve/{urllib.parse.quote(approval_id)}",
             body,

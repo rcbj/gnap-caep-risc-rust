@@ -18,6 +18,7 @@ mod ssf;
 mod subject;
 mod tlsprovider;
 pub mod token_cache;
+mod http_url;
 mod urlutil;
 
 pub use client::{Client, Finished, Grant, GrantResult, Pending, PUSH_TOKEN_PARAM};
